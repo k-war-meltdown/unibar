@@ -205,7 +205,7 @@ private final class PlainWindow: NSWindow {
 /// Puts the Mac back as it was and takes UniBar's own files away.
 @MainActor enum Remover {
     static func ask(_ app: AppState) {
-        MenuPresenter.confirm("Remove UniBar?", "The Dock and menu bar come back, and UniBar's settings are deleted. You cannot undo this. "
+        MenuPresenter.confirm("Remove UniBar?", "The Dock comes back, and UniBar's settings are deleted. You cannot undo this. "
                               + "Then drag UniBar to the Trash.", button: "Remove", isDestructive: true) { Task { await remove(app) } }
     }
 

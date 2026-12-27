@@ -67,6 +67,10 @@ banned = r"\bold bars?\b|\btop (?:menu )?bar\b|\btray\b|\bthe arrow\b|\bthree do
 hits = [f"{n.split('/')[-1]}:{at}  {w[:80]}" for n, t in files.items() for at, w in words(n, t) if re.search(banned, w, re.I)]
 check("One name for each thing", "no old bars, top bar, tray, pills, three dots, small icons", hits)
 
+# UniBar restores the Dock. Whether macOS hides its menu bar is the user's own setting, and UniBar never changes it.
+wrong = [f"{n.split('/')[-1]}:{line(t, m.start())}  {m.group(0)[:80]}" for n, t in files.items() for m in re.finditer(r'"[^"\n]*\bmenu bar comes? back[^"\n]*"', t)]
+check("Only the Dock is promised back", "no text says that the menu bar comes back", wrong)
+
 # 2. Menus
 acting = []
 for n, t in files.items():
@@ -125,5 +129,5 @@ painted = [f"{n.split('/')[-1]}:{line(files[n], m.start())}  {m.group(0)}" for n
            for m in re.finditer(r"\bDivider\(\)|BarDivider|Gradient\w*\(|controlAccentColor", files[n])]
 check("One quiet sheet", "no lines, no shine, no blue marks", painted)
 
-print(f"\n{failed} of 13 checks fail." if failed else "\nALL INTERFACE CHECKS PASSED")
+print(f"\n{failed} of 14 checks fail." if failed else "\nALL INTERFACE CHECKS PASSED")
 sys.exit(1 if failed else 0)

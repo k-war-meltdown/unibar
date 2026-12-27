@@ -1,0 +1,9 @@
+build/
+.build/
+.swiftpm/
+*.xcodeproj
+App/Info.plist
+Rescue/Info.plist
+App/UniBar.entitlements
+Config/Local.xcconfig
+.DS_Store

@@ -1,0 +1,81 @@
+name: UniBar
+options:
+  bundleIdPrefix: app.unibar
+  deploymentTarget:
+    macOS: "27.0"
+  createIntermediateGroups: true
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+packages:
+  UniBarCore:
+    path: Packages/UniBarCore
+targets:
+  UniBar:
+    type: application
+    platform: macOS
+    sources:
+      - App
+      - Shared
+      - path: Resources/app.unibar.rescue.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchAgents
+      - path: Resources/UniBar.icon   # light and dark in one file, macOS picks
+        type: file
+        buildPhase: resources
+    dependencies:
+      - package: UniBarCore
+      - target: UniBarRescue
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.unibar.UniBar
+        PRODUCT_NAME: UniBar
+        ASSETCATALOG_COMPILER_APPICON_NAME: UniBar
+    info:
+      path: App/Info.plist
+      properties:
+        LSUIElement: true
+        LSApplicationCategoryType: public.app-category.utilities
+        NSAppleEventsUsageDescription: UniBar asks Finder about the Trash, System Events about Dark Mode and login items, and music apps whether they play.
+        NSBluetoothAlwaysUsageDescription: UniBar shows your Bluetooth devices.
+        NSCalendarsFullAccessUsageDescription: UniBar shows your next events under the clock.
+        NSLocationUsageDescription: macOS needs this before UniBar can show Wi-Fi network names.
+        NSLocationWhenInUseUsageDescription: macOS needs this before UniBar can show Wi-Fi network names.
+        NSDownloadsFolderUsageDescription: UniBar shows your Downloads folder and new downloads.
+        NSRemovableVolumesUsageDescription: UniBar shows new downloads and folders that are on another drive.
+        NSDesktopFolderUsageDescription: UniBar shows new screenshots from your Desktop in its launcher.
+        NSFocusStatusUsageDescription: UniBar shows whether a Focus is on.
+    entitlements:
+      path: App/UniBar.entitlements
+      properties:
+        com.apple.security.automation.apple-events: true
+        com.apple.security.personal-information.calendars: true
+        com.apple.security.personal-information.location: true
+  UniBarRescue:
+    type: application      # its own bundle, or macOS takes the helper for UniBar itself
+    platform: macOS
+    sources:
+      - Rescue
+      - Shared
+    dependencies:
+      - package: UniBarCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.unibar.rescue
+        PRODUCT_NAME: UniBarRescue
+        SKIP_INSTALL: true
+    info:
+      path: Rescue/Info.plist
+      properties:
+        LSUIElement: true
+schemes:
+  UniBar:
+    build:
+      targets:
+        UniBar: all

@@ -1,0 +1,310 @@
+import AppKit
+import SwiftUI
+import UniBarCore
+
+/// Pictures of windows. They are taken only when a popover or the switcher needs them, and used again for 10 seconds.
+@MainActor @Observable final class PreviewCache {
+    static let shared = PreviewCache()
+    private(set) var pictures: [CGWindowID: NSImage] = [:]
+    @ObservationIgnored private var takenAt: [CGWindowID: Date] = [:]
+    @ObservationIgnored private var loading: Set<CGWindowID> = []
+
+    static var isAllowed: Bool { CGPreflightScreenCaptureAccess() }
+
+    @ObservationIgnored private var remembering: Task<Void, Never>?
+
+    /// Stage Manager shrinks a window as soon as it goes to the side, so its picture is taken while it is in front.
+    func remember(_ window: WindowInfo?) {
+        remembering?.cancel()
+        guard let window, MacSwitch.shared.stageManager, Self.isAllowed else { return }
+        remembering = Task {
+            try? await Task.sleep(for: .milliseconds(900))
+            if !Task.isCancelled { await load(window) }
+        }
+    }
+
+    /// A picture is used again for ten seconds. When macOS gives none, for example for a minimized window, the last one stays.
+    func load(_ window: WindowInfo, patience: Int = 2) async {
+        let id = window.id
+        guard Self.isAllowed, !loading.contains(id), (takenAt[id] ?? .distantPast).timeIntervalSinceNow < -10 else { return }
+        loading.insert(id)
+        defer { loading.remove(id) }
+        guard let image = await WindowPreview.image(of: window, patience: patience) else { return }
+        withAnimation(.hover) { pictures[id] = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height)) }
+        takenAt[id] = .now
+        while pictures.count > 16, let oldest = takenAt.min(by: { $0.value < $1.value })?.key {
+            pictures[oldest] = nil
+            takenAt[oldest] = nil
+        }
+    }
+}
+
+/// Opens a popover when the pointer rests on a button, and closes it when the pointer has left both.
+@MainActor final class HoverPreviews {
+    static let shared = HoverPreviews()
+    private var opening: Task<Void, Never>?
+    private var closing: Task<Void, Never>?
+    private var shownID: String?
+
+    private var isShown: Bool { shownID != nil && PopoverCenter.shared.openID == shownID }
+    private var mayOpen: Bool {
+        !BarLock.shared.menuOpen && !BarLock.shared.dragging && (PopoverCenter.shared.openID == nil || isShown)
+    }
+
+    func enter(_ id: String, _ anchor: Anchor, after delay: Double, content: @escaping @MainActor () -> AnyView) {
+        cancel()
+        guard mayOpen else { return }
+        let wait = isShown ? 0.05 : delay
+        opening = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard !Task.isCancelled, let self, mayOpen, anchor.touchFrame.contains(NSEvent.mouseLocation) else { return }
+            shownID = PopoverCenter.hover + id
+            PopoverCenter.shared.show(PopoverCenter.hover + id, from: anchor) { content() }
+        }
+    }
+
+    func leave(_ anchor: Anchor) {
+        cancel()
+        guard isShown else { return }
+        closing = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            while !Task.isCancelled, let self, isShown {
+                let pointer = NSEvent.mouseLocation
+                if !PopoverCenter.shared.frame.insetBy(dx: -8, dy: -12).contains(pointer) && !anchor.touchFrame.contains(pointer) {
+                    PopoverCenter.shared.close()
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+    }
+
+    /// The pointer is on something that has no windows to show.
+    func close() {
+        cancel()
+        if isShown { PopoverCenter.shared.close() }
+    }
+
+    /// Called for every click, so nothing opens after it.
+    func cancel() {
+        opening?.cancel()
+        closing?.cancel()
+    }
+}
+
+/// A window as a picture with its title. The icon is shown only where windows of several apps stand together.
+struct WindowCard: View {
+    let window: WindowInfo
+    var width: CGFloat = 200
+    /// Return, or letting go of the keys, opens this one.
+    var isChosen = false
+    /// The window in front.
+    var isActive = false
+    var showsPicture = true
+    var showsApp = true
+    let select: () -> Void
+    var close: (() -> Void)?
+    var pointed: (() -> Void)?
+    @State private var isHovered = false
+    @State private var visiblePreview: (id: CGWindowID, image: NSImage)?
+
+    /// Nothing is said twice: below the name of the app, a window without a title of its own needs none.
+    private var title: String { showsApp || window.shownTitle != window.appName ? window.shownTitle : "" }
+
+    var body: some View {
+        Button(action: select) {
+            VStack(spacing: 4) {
+                picture.frame(width: width - 12, height: (width - 12) * 0.62)
+                HStack(spacing: 5) {
+                    if showsApp { IconView(window.appIcon, size: 16) }
+                    Text(title.isEmpty ? " " : title).font(.callout).fontWeight(isChosen || isActive ? .semibold : .regular).lineLimit(1).truncationMode(.middle)
+                }
+                .padding(.horizontal, 4).frame(height: 18)
+            }
+            .padding(6)
+            .frame(width: width)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .background { RowShade(isChosen: isChosen) }
+        .modifier(KeyTarget(isHovered: isHovered && !isChosen && pointed == nil, rest: isActive && !isChosen ? 0.06 : 0, action: select))
+        .accessibilityLabel("\(window.shownTitle), \(window.appName)")
+        .accessibilityValue(window.isMinimized ? "minimized" : "")
+        .accessibilityAddTraits(isChosen || isActive ? .isSelected : [])
+        .overlay(alignment: .topTrailing) {
+            if let close {
+                CloseButton(label: "Close \(window.shownTitle)", isOnPicture: true, action: close).padding(5)
+                    .opacity(isHovered ? 1 : 0).animation(.hover, value: isHovered)
+            }
+        }
+        .onHover { isHovered = $0 }
+        .onContinuousHover { if case .active = $0 { pointed?() } }
+        // With many windows their pictures come one after the other, so each one waits for its turn.
+        .task(id: window.id) {
+            guard showsPicture else { return }
+            let cache = PreviewCache.shared
+            if let image = cache.pictures[window.id] { visiblePreview = (window.id, image) }
+            await cache.load(window, patience: 20)
+            if !Task.isCancelled, let image = cache.pictures[window.id] { visiblePreview = (window.id, image) }
+        }
+        .onDisappear { visiblePreview = nil }
+    }
+
+    @ViewBuilder private var picture: some View {
+        if showsPicture, let image = PreviewCache.shared.pictures[window.id] ?? (visiblePreview?.id == window.id ? visiblePreview?.image : nil) {
+            Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).clipShape(.rect(cornerRadius: 6, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+                .transition(.opacity)
+                .opacity(window.isMinimized ? 0.6 : 1)
+        } else {
+            VStack(spacing: 4) {
+                IconView(window.appIcon, size: 48)
+                if window.isMinimized { Text("Minimized").font(.caption).foregroundStyle(.secondary) }
+            }
+        }
+    }
+}
+
+/// A window on another desktop. It shows its icon, because a new picture of it would count as a recording.
+struct FarCard: View {
+    let window: OtherWindow
+    let icon: NSImage
+    let width: CGFloat
+    let isChosen: Bool
+    let select: () -> Void
+    let pointed: () -> Void
+
+    var body: some View {
+        Button(action: select) {
+            VStack(spacing: 4) {
+                VStack(spacing: 4) {
+                    IconView(icon, size: 48)
+                    Text(ContinueText.place(window)).font(.caption).foregroundStyle(.secondary)
+                }
+                .frame(width: width - 12, height: (width - 12) * 0.62)
+                HStack(spacing: 5) {
+                    IconView(icon, size: 16)
+                    Text(window.title).font(.callout).fontWeight(isChosen ? .semibold : .regular).lineLimit(1).truncationMode(.middle)
+                }
+                .padding(.horizontal, 4).frame(height: 18)
+            }
+            .padding(6).frame(width: width).contentShape(.rect)
+        }
+        .buttonStyle(.plain).background { RowShade(isChosen: isChosen) }
+        .accessibilityLabel(ContinueText.spoken(window)).accessibilityAddTraits(isChosen ? .isSelected : [])
+        .onContinuousHover { if case .active = $0 { pointed() } }
+    }
+}
+
+/// The windows of one app or one window button: a picture or a line for each, with a close button.
+struct PreviewView: View {
+    let app: AppState
+    let title: String
+    let ids: [CGWindowID]
+    var owner: pid_t?
+    var available: CGFloat = 1024
+    /// Opened by the pointer alone. Then nothing asks for a permission.
+    var isHover = false
+    @AppStorage("askedForScreenRecording") private var hasAsked = false
+    @State private var isAllowed = PreviewCache.isAllowed
+    @State private var listMode = false
+
+    var body: some View {
+        let list = app.windows.windows.filter { window in owner.map { window.pid == $0 } ?? ids.contains(window.id) }
+        let showsCards = isAllowed && (isHover || app.settings.value.previews)
+        // Keep the original panel width while windows open or close under the pointer.
+        let width = min(Self.cardsWidth(ids.count), available - 2 * Metrics.popoverPadding - 16)
+        PopoverPage(title: title, width: showsCards ? width : Metrics.normal) {
+            if showsCards && !listMode { cards(list) } else { rows(list) }
+            if !isHover, app.settings.value.previews, !isAllowed { explanation }
+        } end: {
+            if list.count > 1 || listMode {
+                Text(list.count, format: .number).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                if showsCards && !isHover {
+                    Button { listMode.toggle() } label: {
+                        Image(systemName: listMode ? "rectangle.grid.1x2" : "list.bullet").frame(width: 26, height: 24)
+                    }
+                    .buttonStyle(.borderless).help(listMode ? "Show Previews" : "Show List")
+                    .accessibilityLabel(listMode ? "Show Previews" : "Show List")
+                }
+            }
+        }
+        .onChange(of: listMode) { PopoverKeys.shared.pageChanged() }
+        .onChange(of: list.isEmpty) { _, isEmpty in if isEmpty { PopoverCenter.shared.close() } }
+    }
+
+    private static func cardsWidth(_ count: Int) -> CGFloat { CGFloat(min(max(count, 1), 4)) * 204 - 4 }
+
+    private func cards(_ list: [WindowInfo]) -> some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 4) {
+                ForEach(list) { window in
+                    WindowCard(window: window, isActive: list.count > 1 && window.id == app.windows.activeID, showsApp: false,
+                               select: { choose(window) }, close: { app.windows.close(window) })
+                        .contextMenu { actions(window) }
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(height: 151)
+    }
+
+    private func rows(_ list: [WindowInfo]) -> some View {
+        ScrollView {
+            VStack(spacing: 0) {
+                ForEach(list) { window in
+                    WindowLine(window: window, isActive: window.id == app.windows.activeID, choose: choose, close: app.windows.close)
+                        .contextMenu { actions(window) }
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: CGFloat(min(max(list.count, 1), 12)) * Metrics.rowHeight)
+    }
+
+    @ViewBuilder private func actions(_ window: WindowInfo) -> some View {
+        Button(window.isMinimized ? "Restore" : "Bring to Front") { choose(window) }
+        if !window.isMinimized { Button("Minimize") { app.windows.minimize(window) } }
+        Divider()
+        Button("Close Window") { app.windows.close(window) }
+    }
+
+    @ViewBuilder private var explanation: some View {
+        PopoverLine()
+        if hasAsked {
+            PopoverNote("Turn on UniBar under Screen Recording to see pictures. Then open UniBar again.")
+            PopoverButton("Open Settings…") { SettingsPage.screenRecording.open() }
+        } else {
+            PopoverNote("Window previews need Screen Recording.")
+            PopoverButton("Allow…") {
+                hasAsked = true
+                isAllowed = CGRequestScreenCaptureAccess()
+                if !isAllowed { PopoverCenter.shared.close() }       // so it does not cover the question from macOS
+            }
+        }
+    }
+
+    private func choose(_ window: WindowInfo) {
+        PopoverCenter.shared.close()
+        app.windows.focus(window)
+    }
+}
+
+/// One window as a line. The close button shows only under the pointer.
+private struct WindowLine: View {
+    let window: WindowInfo
+    let isActive: Bool
+    let choose: (WindowInfo) -> Void
+    let close: (WindowInfo) -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        PopoverRow(title: window.shownTitle, detail: window.isMinimized ? "Minimized" : "", isSelected: isActive, endSpace: 20, action: { choose(window) }) {
+            IconView(window.appIcon, size: 18)
+        }
+        .overlay(alignment: .trailing) {
+            CloseButton(label: "Close \(window.shownTitle)") { close(window) }.padding(.trailing, 4).opacity(isHovered ? 1 : 0).animation(.hover, value: isHovered)
+        }
+        .onHover { isHovered = $0 }
+    }
+}

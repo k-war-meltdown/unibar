@@ -39,8 +39,13 @@ import UniBarCore
 
     private(set) var permitted = Permission.isGiven
     private(set) var isRunning = false
-    /// The three dots were clicked: closed apps show in the bar too, as far as they fit.
-    var showsAllApps = false
+    /// The arrow can move underneath a stationary pointer when the row folds.
+    @ObservationIgnored var foldedAt: NSPoint?
+    var showsAllApps = false {
+        didSet {
+            if oldValue && !showsAllApps { foldedAt = NSEvent.mouseLocation }
+        }
+    }
     @ObservationIgnored private var pauses: Set<String> = []
     @ObservationIgnored private var topBarTask: Task<Void, Never>?
 
@@ -68,6 +73,10 @@ import UniBarCore
         desktops.switchFailed = { [weak windows] in windows?.desktopChanged() }
         keeper = WindowKeeper(settings: settings, windows: windows)
         snapper = Snapper(settings: settings, windows: windows)
+        apps.didLaunch = { [weak self] in
+            guard let self, showsAllApps, settings.value.autoExpandApps else { return }
+            withAnimation(.bar) { self.showsAllApps = false }
+        }
         media.audioChanged = { [weak tray] in tray?.lookSoon() }
         followPill()
     }

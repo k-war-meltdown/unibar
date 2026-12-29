@@ -67,6 +67,7 @@ public struct UniBarSettings: Codable, Equatable, Sendable {
     public var arrivalsAllowed = false
     public var closedApps = BarPlace.fold
     public var recentApps = BarPlace.fold
+    public var autoExpandApps = true
     public var showFolders = true
     public var showTrash = true
     public var recents: [String] = []

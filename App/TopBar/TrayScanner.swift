@@ -108,9 +108,13 @@ extension AXClient {
                 guard let place = frame(icons[i].node), place.width > 1 else { return nil }
                 icons[i].frame = place
                 if let number = icons[i].valueNode { icons[i].text = text(number, kAXValueAttribute) ?? icons[i].text }
-            } else if icons[i].hasState {
-                guard let value = number(icons[i].node, kAXValueAttribute) else { return nil }
-                icons[i].isOn = value == 1
+            } else if icons[i].symbol != nil || icons[i].hasState {
+                let name = icons[i].id.lowercased()
+                if name.contains("stagemanager") || name.contains("dock.autohide") { continue }
+                if let value = number(icons[i].node, kAXValueAttribute) {
+                    icons[i].hasState = true
+                    icons[i].isOn = value == 1
+                } else if icons[i].hasState { return nil }
             } else if !icons[i].text.isEmpty {
                 guard let title = text(icons[i].node, kAXTitleAttribute), !title.isEmpty else { return nil }
                 icons[i].text = title
@@ -157,7 +161,11 @@ extension AXClient {
         }
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(5))
+                for _ in 0..<5 {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    await self?.refreshSwitches()
+                }
                 await self?.look()
                 await self?.takePictures()
             }
@@ -169,6 +177,50 @@ extension AXClient {
         observation = nil
         loop?.cancel()
         looks?.cancel()
+    }
+
+    /// Only read controls between full scans. A changed switch invalidates its old picture.
+    func refreshSwitches() async {
+        MacSwitch.shared.refresh()
+        let controls = icons.filter { $0.symbol != nil && $0.pillOwner == nil }
+        guard !controls.isEmpty else { return }
+        guard let fresh = await AXClient.shared.refreshed(controls) else {
+            fullLookAt = .distantPast
+            if publish(icons) { await takePictures() }
+            return
+        }
+        var updated = icons
+        for control in fresh {
+            guard let index = updated.firstIndex(where: { $0.node == control.node }) else { continue }
+            updated[index].isOn = control.isOn
+            updated[index].hasState = control.hasState
+        }
+        if publish(updated) { await takePictures() }
+    }
+
+    @discardableResult private func publish(_ scanned: [TrayIcon]) -> Bool {
+        var next = scanned
+        for i in next.indices where next[i].symbol != nil {
+            let name = next[i].id.lowercased()
+            if name.contains("stagemanager") {
+                next[i].isOn = MacSwitch.shared.stageManager
+                next[i].hasState = true
+            } else if name.contains("dock.autohide") {
+                next[i].isOn = MacSwitch.shared.dockHides
+                next[i].hasState = true
+            }
+        }
+        guard next != icons else { return false }
+        var changed = false
+        for item in next where item.symbol != nil {
+            guard let old = icons.first(where: { $0.id == item.id }), old.isOn != item.isOn || old.node != item.node else { continue }
+            taken[item.id] = nil
+            pictures[item.id] = nil
+            changed = true
+        }
+        if changed { clock.again() }
+        icons = next
+        return changed
     }
 
     /// Some apps add their icon a while after they open.
@@ -191,7 +243,7 @@ extension AXClient {
         guard let agent = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.MenuBarAgent").first else { return }
         let count = await AXClient.shared.iconCount(agent: agent.processIdentifier)
         if !everything, count == lastCount, fullLookAt.timeIntervalSinceNow > -30, let new = await AXClient.shared.refreshed(icons) {
-            if new != icons, new.map(\.id) == icons.map(\.id) { icons = new }
+            if new.map(\.id) == icons.map(\.id) { publish(new) }
             return
         }
         lastCount = count
@@ -209,7 +261,7 @@ extension AXClient {
         let order = slots.update(new.compactMap(\.pillOwner), isRecording: isRecording)
         new = order.compactMap { known[$0] } + new.filter { $0.pillOwner == nil }
         fullLookAt = .now
-        if new != icons { icons = new }
+        publish(new)
         let pids = Set(new.map(\.pid))
         names = names.filter { pids.contains($0.key) }
     }
@@ -221,6 +273,7 @@ extension AXClient {
         // An icon whose menu is open has a shade behind it.
         guard !wanted.isEmpty, opener.openID == nil, !BarLock.shared.isLocked, clock.isDue(wanted) else { return }
         guard let new = await IconCamera.take(wanted) else { clock.again(); return }
+        guard wanted == icons.filter({ $0.pillOwner == nil && $0.text.isEmpty && $0.frame.width > 4 }) else { clock.again(); return }
         let ids = Set(wanted.map(\.id)), before = taken
         taken = taken.filter { ids.contains($0.key) }.merging(new.filter { $0.value.kind != .unusable }) { $1 }
         guard taken != before else { return }
@@ -282,10 +335,10 @@ extension AXClient {
         Task {
             let icon = await fresh(icon)
             if icon.symbol == nil { opener.open(icon, click, from: anchor); return }
-            // A switch: show the new state at once, then make sure that it is true.
-            if let i = icons.firstIndex(where: { $0.id == icon.id }), icons[i].hasState { icons[i].isOn.toggle() }
             await MacSwitch.shared.flip(icon.id, icon: icon)
             await look(everything: true)
+            clock.again()
+            await takePictures()
         }
     }
 

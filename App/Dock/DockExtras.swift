@@ -9,6 +9,8 @@ struct MoreAppsButton: View {
     let folded: [WindowButton]
     let isGhost: Bool
 
+    @State private var pendingHover: Task<Void, Never>?
+
     private static func unfolds(_ folded: [WindowButton], _ app: AppState) -> Bool {
         !app.showsAllApps && folded.contains { WindowButtons.choice($0, app) == .fold }
     }
@@ -38,17 +40,32 @@ struct MoreAppsButton: View {
     var body: some View {
         let metrics = app.settings.metrics, unfolds = Self.unfolds(folded, app)
         let unfold: (Anchor) -> Void = { _ in
-            HoverPreviews.shared.cancel()
+            pendingHover?.cancel()
+            HoverPreviews.shared.close()
             withAnimation(.bar) { app.showsAllApps = true }
         }
         let list: (Anchor) -> Void = { anchor in
             HoverPreviews.shared.cancel()
+            pendingHover?.cancel()
             MenuPresenter.pop(menu(anchor), above: anchor)
         }
         BarItem(id: "\(prefix)apps-more", label: Self.label(folded, app), value: "\(folded.count)", isGhost: isGhost, isTall: true,
                 width: metrics.appButton, height: metrics.itemHeight,
                 // Menus open when the button goes down. Everything else happens when it comes up.
-                actions: ItemActions(press: unfolds ? nil : list, click: unfolds ? unfold : nil, secondary: list)) { Self.face(folded, app) }
+                actions: ItemActions(press: unfolds ? nil : list, click: unfolds ? unfold : nil, secondary: list, hover: { inside, anchor in
+                    pendingHover?.cancel()
+                    guard inside else { app.foldedAt = nil; return }
+                    guard unfolds, app.settings.value.autoExpandApps, app.foldedAt != NSEvent.mouseLocation else { return }
+                    pendingHover = Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        guard !Task.isCancelled, app.settings.value.autoExpandApps, Self.unfolds(folded, app),
+                              anchor.view?.window?.ignoresMouseEvents == false,
+                              anchor.touchFrame.contains(NSEvent.mouseLocation), NSEvent.pressedMouseButtons == 0,
+                              !BarLock.shared.dragging, !BarLock.shared.menuOpen else { return }
+                        unfold(anchor)
+                    }
+                })) { Self.face(folded, app) }
+            .onDisappear { pendingHover?.cancel() }
     }
 
     private func menu(_ anchor: Anchor) -> NSMenu {

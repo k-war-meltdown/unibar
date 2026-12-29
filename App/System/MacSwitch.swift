@@ -28,6 +28,7 @@ import UniBarCore
         refresh()
         guard (name == Self.stage ? stageManager : dockHides) != wanted else { return }
         await flip(name, in: tray)
+        await tray.refreshSwitches()
     }
 
     /// The switch in the real top bar is used when the user has it there.

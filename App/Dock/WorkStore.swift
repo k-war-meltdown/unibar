@@ -303,7 +303,7 @@ struct DesktopApp: Identifiable, Equatable {
         return "\(face.id)/\(title)"
     }
     /// Every app that can open web pages. Not all of them say which window is private, so their titles are never kept.
-    private static func browsers() -> Set<String> {
+    static func browsers() -> Set<String> {
         if let known = knownBrowsers { return known }
         let found = URL(string: "https://example.com").map { NSWorkspace.shared.urlsForApplications(toOpen: $0) } ?? []
         let ids = Set(found.compactMap { Bundle(url: $0)?.bundleIdentifier })

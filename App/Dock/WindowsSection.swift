@@ -302,6 +302,7 @@ struct AppButton: View {
         let entry = button.entry, metrics = app.settings.metrics, showsTitle = WindowButtons.showsTitle(button, level: level, app)
         return AppFace(icon: app.apps.icon(entry), size: metrics.appIcon, badgeSize: metrics.badge,
                        title: showsTitle ? button.name : nil,
+                       tabs: app.windows.browserTabs.total(button.windows),
                        count: button.isWindow ? 0 : button.windows.count, badge: button.speaksForApp ? app.badges.badges[entry.id] : nil,
                        progress: button.speaksForApp ? app.badges.progress[entry.id] : nil,
                        sign: sign(button, app), isFront: isActive(button, app), side: metrics.appShade.inset,
@@ -341,6 +342,7 @@ struct AppButton: View {
 
     private func value(_ badge: String?) -> String {
         var parts: [String] = []
+        if let tabs = app.windows.browserTabs.total(button.windows) { parts.append(BrowserTabs.label(tabs)) }
         if let badge { parts.append(Int(badge) == nil ? badge : "\(badge) unread") }
         if let sign = Self.sign(button, app), sign != .unread { parts.append(NewsText.spoken(sign)) }
         if button.speaksForApp, let progress = app.badges.progress[entry.id] { parts.append("\(Int(min(max(progress, 0), 1) * 100)) percent done") }
@@ -392,6 +394,7 @@ struct AppFace: View {
     let size: CGFloat
     let badgeSize: (text: CGFloat, height: CGFloat)
     let title: String?
+    let tabs: Int?
     let count: Int
     let badge: String?
     let progress: Double?
@@ -415,7 +418,7 @@ struct AppFace: View {
     /// The same text means the same picture.
     var look: String {
         let done = progress.map { Int($0 * 100) } ?? -1
-        return "\(ObjectIdentifier(icon).hashValue) \(size) \(count) \(badge ?? "") \(done) \(sign?.rawValue ?? -1) \(isDimmed) \(isFront && title != nil)"
+        return "\(ObjectIdentifier(icon).hashValue) \(size) \(tabs ?? 0) \(count) \(badge ?? "") \(done) \(sign?.rawValue ?? -1) \(isDimmed) \(isFront && title != nil)"
     }
 
     var body: some View {
@@ -445,9 +448,19 @@ struct AppFace: View {
                     label("\(count)", .white, Color(white: 0.25)).overlay(Capsule().strokeBorder(.white.opacity(0.25), lineWidth: 1)).offset(x: 4, y: 2)
                 }
             }
-            .overlay(alignment: .topTrailing) { if let badge, !badge.isEmpty { label(badge, .white, .red).offset(x: corner, y: -corner) } }
+            .overlay(alignment: .topTrailing) {
+                if let badge, !badge.isEmpty {
+                    label(badge, .white, .red).offset(x: corner, y: -corner)
+                } else if let tabs {
+                    tabBadge(tabs).offset(x: corner, y: -corner)
+                }
+            }
             .overlay(alignment: .topLeading) {
-                if let sign { SignMark(sign: sign, size: badgeSize).offset(x: -corner, y: -corner) }
+                if let sign, sign != .unread {
+                    SignMark(sign: sign, size: badgeSize).offset(x: -corner, y: -corner)
+                } else if let tabs, let badge, !badge.isEmpty {
+                    tabBadge(tabs).offset(x: -corner, y: -corner)
+                }
             }
             .scaleEffect(isPulsing ? 1.12 : 1 + (raise ?? 0) * 0.16, anchor: .bottom)
             .offset(y: isUp ? -6 : raise == nil ? 0 : -2)
@@ -457,6 +470,12 @@ struct AppFace: View {
 
     /// How far a mark stands out over the corner of the icon.
     private var corner: CGFloat { (size * 0.2).rounded() }
+    private func tabBadge(_ tabs: Int) -> some View {
+        label(BrowserTabs.badge(tabs), .white, Color(white: 0.22))
+            .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+            .allowsHitTesting(false)
+    }
+
     private func label(_ text: String, _ color: Color, _ fill: Color) -> some View { BadgeLabel(text: text, color: color, fill: fill, size: badgeSize) }
 
     private func bar(_ value: Double) -> some View {

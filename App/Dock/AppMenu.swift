@@ -9,7 +9,15 @@ import UniBarCore
         let running = entry.pid.flatMap { NSRunningApplication(processIdentifier: $0) }
         guard let pid = entry.pid, let running else { return NSMenu(groups: [entry.isAway ? [] : [ActionItem("Open") { app.apps.open(entry) }], options(entry, app)]) }
         let list = windowList(of: pid, app, showAll)
-        let first = window.map { commands(for: $0, app) + (app.windows.windows(of: pid).count > 1 ? [.item("Windows", NSMenu(groups: [list]))] : []) } ?? list
+        var first = window.map { commands(for: $0, app) + (app.windows.windows(of: pid).count > 1 ? [.item("Windows", NSMenu(groups: [list]))] : []) } ?? list
+        let targets = window.map { [$0] } ?? app.windows.windows(of: pid)
+        for target in targets where app.windows.browserTabs.picker(in: target) != nil {
+            let title = targets.count == 1 ? "All Tabs" : "All Tabs — \(target.shownTitle)"
+            first.append(ActionItem(title) { app.windows.showTabPicker(in: target) })
+        }
+        if app.windows.windows(of: pid).contains(where: { !app.windows.browserTabs.tabs(in: $0).isEmpty }) {
+            first.append(ActionItem("Show Windows and Tabs") { showAll() })
+        }
         return NSMenu(groups: [first, window.map { watch($0, app) } ?? [], ownMenus(of: pid, name: entry.name), options(entry, app), ending(running, entry, app)])
     }
 

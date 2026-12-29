@@ -208,17 +208,52 @@ struct PreviewView: View {
     @AppStorage("askedForScreenRecording") private var hasAsked = false
     @State private var isAllowed = PreviewCache.isAllowed
     @State private var listMode = false
+    @State private var showingWindows = false
+    @State private var showingList = false
 
     var body: some View {
         let list = app.windows.windows.filter { window in owner.map { window.pid == $0 } ?? ids.contains(window.id) }
+        let tabCount = list.reduce(0) { $0 + app.windows.browserTabs.tabs(in: $1).count }
+        let tabs = tabCount > 0 ? tabCount : nil
+        let pickers = list.filter { app.windows.browserTabs.picker(in: $0) != nil }
         let showsCards = isAllowed && (isHover || app.settings.value.previews)
         // Keep the original panel width while windows open or close under the pointer.
         let width = min(Self.cardsWidth(ids.count), available - 2 * Metrics.popoverPadding - 16)
-        PopoverPage(title: title, width: showsCards ? width : Metrics.normal) {
-            if showsCards && !listMode { cards(list) } else { rows(list) }
-            if !isHover, app.settings.value.previews, !isAllowed { explanation }
+        let gallery = showsCards && tabCount > 1 && list.allSatisfy { app.windows.browserTabs.offersPictures($0) }
+        let showingTabs = gallery ? !showingWindows : showingList
+        let columns = min(4, max(1, Int((available - 48) / 176)), max(1, tabCount))
+        let windowWidth = showsCards ? (tabs == nil && pickers.isEmpty ? width : max(width, Metrics.normal)) : Metrics.normal
+        let pageWidth = gallery ? CGFloat(columns * 176 - 4) : windowWidth
+        PopoverPage(title: title, width: pageWidth) {
+            if showingTabs, let tabs {
+                if gallery {
+                    TabGallery(app: app, windows: list, columns: columns)
+                } else {
+                    tabList(list, count: tabs)
+                }
+            } else {
+                if showsCards && !listMode { cards(list) } else { rows(list) }
+                if !isHover, app.settings.value.previews, !isAllowed { explanation }
+            }
         } end: {
-            if list.count > 1 || listMode {
+            if let tabs {
+                if gallery && showingTabs { Text(BrowserTabs.label(tabs)).font(.callout.monospacedDigit()).foregroundStyle(.secondary) }
+                Button {
+                    if gallery { showingWindows.toggle() } else { showingList.toggle() }
+                } label: {
+                    Label(showingTabs ? "Windows" : BrowserTabs.label(tabs), systemImage: showingTabs ? "macwindow" : "square.on.square")
+                        .font(.callout.monospacedDigit()).fixedSize()
+                }
+                .buttonStyle(.borderless)
+            }
+            if pickers.count == 1, let window = pickers.first {
+                Button("All Tabs") { showPicker(window) }.buttonStyle(.borderless)
+            } else if !pickers.isEmpty {
+                Menu("All Tabs") {
+                    ForEach(pickers) { window in Button(window.shownTitle) { showPicker(window) } }
+                }.fixedSize()
+            }
+            if !showingTabs && (list.count > 1 || listMode) {
                 Text(list.count, format: .number).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                 if showsCards && !isHover {
                     Button { listMode.toggle() } label: {
@@ -229,8 +264,33 @@ struct PreviewView: View {
                 }
             }
         }
+        .onChange(of: showingTabs) { PopoverKeys.shared.pageChanged() }
+        .onChange(of: tabs) { if tabs == nil { showingList = false; showingWindows = false } }
         .onChange(of: listMode) { PopoverKeys.shared.pageChanged() }
         .onChange(of: list.isEmpty) { _, isEmpty in if isEmpty { PopoverCenter.shared.close() } }
+    }
+
+    private func showPicker(_ window: WindowInfo) {
+        PopoverCenter.shared.close()
+        app.windows.showTabPicker(in: window)
+    }
+
+    private func tabList(_ windows: [WindowInfo], count: Int) -> some View {
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                    let nodes = app.windows.browserTabs.tabs(in: window)
+                    ForEach(Array(nodes.enumerated()), id: \.element) { offset, node in
+                        BrowserTabRow(node: node, number: offset + 1, detail: windows.count > 1 ? "Window \(index + 1)" : "") {
+                            PopoverCenter.shared.close()
+                            app.windows.selectTab(node, in: window)
+                        }
+                    }
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: CGFloat(min(count, 12)) * Metrics.rowHeight)
     }
 
     private static func cardsWidth(_ count: Int) -> CGFloat { CGFloat(min(max(count, 1), 4)) * 204 - 4 }
@@ -306,5 +366,106 @@ private struct WindowLine: View {
             CloseButton(label: "Close \(window.shownTitle)") { close(window) }.padding(.trailing, 4).opacity(isHovered ? 1 : 0).animation(.hover, value: isHovered)
         }
         .onHover { isHovered = $0 }
+    }
+}
+
+/// Load titles only for visible rows and discard them with the picker.
+private struct BrowserTabRow: View {
+    let node: AXNode
+    let number: Int
+    let detail: String
+    let select: () -> Void
+    @State private var title: String?
+
+    var body: some View {
+        PopoverRow(title: title ?? "Tab \(number)", detail: detail, action: select) {
+            Image(systemName: "square.on.square")
+        }
+        .task(id: node) { title = await TabReader.shared.title(node) }
+    }
+}
+
+/// Only the current page owns images, including when a browser has hundreds of tabs.
+private struct TabGallery: View {
+    let app: AppState
+    let windows: [WindowInfo]
+    let columns: Int
+    @State private var page = 0
+
+    private struct Entry: Identifiable {
+        let id: AXNode
+        let window: WindowInfo
+        let number: Int
+    }
+
+    var body: some View {
+        let entries = windows.flatMap { window in
+            app.windows.browserTabs.tabs(in: window).enumerated().map { Entry(id: $0.element, window: window, number: $0.offset + 1) }
+        }
+        let capacity = columns * 2
+        let last = max(0, entries.count - 1) / capacity
+        let current = min(page, last)
+        let visible = entries.dropFirst(current * capacity).prefix(capacity)
+        VStack(spacing: 4) {
+            LazyVGrid(columns: Array(repeating: GridItem(.fixed(172), spacing: 4), count: columns), spacing: 4) {
+                ForEach(visible) { entry in
+                    TabPictureCard(node: entry.id, number: entry.number) {
+                        PopoverCenter.shared.close()
+                        app.windows.selectTab(entry.id, in: entry.window)
+                    }
+                }
+            }
+            if last > 0 {
+                HStack {
+                    Button { page = current - 1 } label: { Image(systemName: "chevron.left") }
+                        .disabled(current == 0).accessibilityLabel("Previous tabs")
+                    Text("\(current + 1) of \(last + 1)").font(.callout.monospacedDigit())
+                    Button { page = current + 1 } label: { Image(systemName: "chevron.right") }
+                        .disabled(current == last).accessibilityLabel("Next tabs")
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .onChange(of: last) { page = min(page, last) }
+    }
+}
+
+private struct TabPictureCard: View {
+    let node: AXNode
+    let number: Int
+    let select: () -> Void
+    @State private var title: String?
+    @State private var picture: CGImage?
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: select) {
+            VStack(spacing: 4) {
+                ZStack {
+                    Color.primary.opacity(0.06)
+                    if let picture {
+                        Image(decorative: picture, scale: 2).resizable().scaledToFit()
+                    } else {
+                        Image(systemName: "macwindow").font(.title2).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(width: 160, height: 100).clipShape(.rect(cornerRadius: 6))
+                Text(title ?? "Tab \(number)").font(.callout).lineLimit(1).truncationMode(.middle).frame(width: 160, height: 18)
+            }
+            .padding(6).contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .modifier(KeyTarget(isHovered: hovered, action: select))
+        .onHover { hovered = $0 }
+        .task(id: node) {
+            defer { picture = nil }
+            while !Task.isCancelled {
+                title = await TabReader.shared.title(node)
+                let next = await TabPictures.shared.read(node)
+                guard !Task.isCancelled else { return }
+                picture = next
+                try? await Task.sleep(for: .seconds(next == nil ? 5 : 2))
+            }
+        }
     }
 }

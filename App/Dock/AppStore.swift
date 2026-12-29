@@ -22,6 +22,7 @@ struct AppEntry: Identifiable, Equatable, Sendable {
 
     /// Regular apps in the order they were opened.
     private(set) var running: [NSRunningApplication] = []
+    @ObservationIgnored var didLaunch: () -> Void = {}
     private(set) var frontID: String?
     /// What the bar shows. Kept, because names and places come from the disk and several parts ask for them all the time.
     private(set) var entries: [AppEntry] = []
@@ -294,6 +295,7 @@ struct AppEntry: Identifiable, Equatable, Sendable {
         }
         remember(closed)
         if kept + new != running { running = kept + new }
+        if !new.isEmpty { didLaunch() }
         let started = launching.intersection(running.map { Self.id($0) })
         if !started.isEmpty { launching.subtract(started) }
         frontChanged()

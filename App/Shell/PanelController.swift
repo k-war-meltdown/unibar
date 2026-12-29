@@ -315,7 +315,11 @@ final class BarContainerView: NSView {
         panel.isTucked = away
         if away {
             let isBusyElsewhere = bars.values.contains { $0 !== bar && !$0.rule.isHidden && $0.panel.frame.contains(NSEvent.mouseLocation) }
-            if !isBusyElsewhere { DockLens.shared.stop(); HoverLabel.shared.hide() }
+            if !isBusyElsewhere {
+                DockLens.shared.stop()
+                HoverLabel.shared.hide()
+                if app.showsAllApps && app.settings.value.autoExpandApps { app.showsAllApps = false }
+            }
             hover(bar, nil)
         }
         let done: @MainActor () -> Void = { [weak self, weak bar, number = bar.slides] in

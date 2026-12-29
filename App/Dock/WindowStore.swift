@@ -63,6 +63,7 @@ private struct ScreenScan: Sendable {
 
 /// Every window on the current desktops, kept up to date by what the apps report. Nothing is asked again and again.
 @MainActor @Observable final class WindowStore {
+    let browserTabs = BrowserTabStore()
     private(set) var windows: [WindowInfo] = []
     /// The same windows without their place. The bar follows this list, so it rests while a window is only moved or resized.
     private(set) var rows: [WindowInfo] = []
@@ -140,6 +141,7 @@ private struct ScreenScan: Sendable {
     func stop() {
         guard isOn else { return }
         isOn = false
+        browserTabs.stop()
         scanGeneration += 1
         predictionTimeout?.cancel()
         isPredicting = false
@@ -195,6 +197,33 @@ private struct ScreenScan: Sendable {
     func isInFront(_ pid: pid_t) -> Bool { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
     func onEvent(_ handler: @escaping @MainActor (WindowEvent) -> Void) { handlers.append(handler) }
 
+    func showTabPicker(in window: WindowInfo) {
+        guard let picker = browserTabs.picker(in: window) else { return }
+        UserChoice.made()
+        Task {
+            let client = AXClient.shared
+            if window.isMinimized { await client.setFlag(window.node, kAXMinimizedAttribute, false) }
+            await client.perform(window.node, kAXRaiseAction)
+            await client.setFlag(window.node, kAXMainAttribute, true)
+            _ = await client.bringForward(window.pid)
+            _ = await client.press(picker)
+        }
+    }
+
+    /// Only press the original control. A closed tab or window must never launch a replacement.
+    func selectTab(_ tab: AXNode, in window: WindowInfo) {
+        guard browserTabs.tabs(in: window).contains(tab) else { return }
+        UserChoice.made()
+        Task {
+            let client = AXClient.shared
+            if window.isMinimized { await client.setFlag(window.node, kAXMinimizedAttribute, false) }
+            guard await client.press(tab) else { return }
+            await client.perform(window.node, kAXRaiseAction)
+            await client.setFlag(window.node, kAXMainAttribute, true)
+            _ = await client.bringForward(window.pid)
+        }
+    }
+
     /// Shows the new order at once, so quick switches in a row are right even while the app is still coming forward.
     func focus(_ w: WindowInfo) {
         UserChoice.made()
@@ -233,6 +262,7 @@ extension WindowStore {
     }
 
     private func follow(_ pid: pid_t, isNew: Bool) {
+        if let app = NSRunningApplication(processIdentifier: pid) { browserTabs.follow(app) }
         let watch = AXWatch(pid: pid) { [weak self] name, node in self?.heard(name, node, pid) }
         watches[pid] = watch
         if isNew { fresh.insert(pid) }
@@ -251,6 +281,7 @@ extension WindowStore {
     }
 
     private func forget(_ pid: pid_t) {
+        browserTabs.forget(pid)
         openers.removeValue(forKey: pid)?.cancel()
         watches.removeValue(forKey: pid)?.stop()
         closed += (known.removeValue(forKey: pid) ?? []).compactMap(\.id)
@@ -492,6 +523,7 @@ extension WindowStore {
         if new != windows { windows = new }
         for i in new.indices { new[i].frame = .zero }
         if new != rows { rows = new }
+        browserTabs.sync(rows)
         let shown = Set(new.map(\.id)), listed = Set(recent)
         let late = scan.onScreen.filter { shown.contains($0) && !listed.contains($0) }
             + new.filter { $0.isMinimized && !listed.contains($0.id) }.map(\.id)

@@ -73,7 +73,7 @@ enum SettingsTopic: CaseIterable {
         case .apps:
             "Open apps, one button for each window, one icon for each app, windows or apps when space is short, grouping, name on the button, app "
                 + "name, window title, none, pinned apps that are closed, recent apps, in the bar, behind the More Apps button, hidden, folders, add, "
-                + "trash"
+                + "trash, hover over the arrow, show more apps, collapse after launch"
         case .hover:
             "Under the pointer, above the bar, hover, window previews, previews open after, delay, speed, name, nothing, closed apps, magnify, lift,"
                 + " highlight, strength, smoothness, fine tuning, restore defaults"
@@ -301,6 +301,11 @@ private struct AppsPage: View {
             }
             place("Pinned apps that are closed", $settings.value.closedApps)
             place("Recent apps", $settings.value.recentApps)
+            if settings.value.closedApps == .fold || settings.value.recentApps == .fold {
+                Toggle("Show more apps on hover", isOn: $settings.value.autoExpandApps)
+                Text("Hover over the arrow to show more apps. The row folds back when an app launches.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             LabeledContent("Folders") {
                 if settings.value.showFolders { Button("Add…") { addFolder() } }
                 Toggle("Folders", isOn: $settings.value.showFolders).labelsHidden().toggleStyle(.switch)

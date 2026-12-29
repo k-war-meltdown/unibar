@@ -41,6 +41,8 @@ targets:
       path: App/Info.plist
       properties:
         LSUIElement: true
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.utilities
         NSAppleEventsUsageDescription: UniBar asks Finder about the Trash, System Events about Dark Mode and login items, and music apps whether they play.
         NSBluetoothAlwaysUsageDescription: UniBar shows your Bluetooth devices.
@@ -74,6 +76,8 @@ targets:
       path: Rescue/Info.plist
       properties:
         LSUIElement: true
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
 schemes:
   UniBar:
     build:

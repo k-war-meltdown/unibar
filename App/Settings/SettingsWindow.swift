@@ -73,6 +73,7 @@ private final class PlainWindow: NSWindow {
         let style: NSWindow.StyleMask = resizable ? [.titled, .closable, .miniaturizable, .resizable] : [.titled, .closable]
         let window = PlainWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: style, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.acceptsMouseMovedEvents = true         // a hidden bar can be called over this window, too
         window.title = title
         window.delegate = self
         window.contentView = NSHostingView(rootView: content.frame(minWidth: size.width, maxWidth: .infinity,

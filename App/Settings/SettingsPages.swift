@@ -34,12 +34,12 @@ enum SettingsTab: String, CaseIterable, Identifiable {
 
 /// Search the words people use for a setting as well as its visible label.
 enum SettingsTopic: CaseIterable {
-    case login, dock, permissions, about, appearance, layout, parts, apps, hover, launcher
+    case login, dock, permissions, about, appearance, hiding, layout, parts, apps, hover, launcher
     case icons, controls, activities, pictures, clearance, snapping, previews, desktops, keys, snapKeys, emergency
 
     var tab: SettingsTab {
         switch self {
-        case .login, .dock, .permissions, .about: .general
+        case .login, .hiding, .dock, .permissions, .about: .general
         case .appearance, .layout, .parts: .bar
         case .apps, .hover, .launcher: .apps
         case .icons, .controls, .activities, .pictures: .icons
@@ -63,6 +63,9 @@ enum SettingsTopic: CaseIterable {
                 + "material, frosted glass, clear glass, no glass, background, see through, solid, transparency, opacity, depth, tint with the accent "
                 + "color, corners, square roundness, space at the sides, space below, margin, glass of all apps, open appearance settings, restore "
                 + "defaults"
+        case .hiding:
+            "Hide the bar automatically, autohide, auto hide, hover, bottom edge, show, appear after, disappear after, delay, slide time, "
+                + "speed, animation, seconds, restore defaults"
         case .layout: "Show, layout, compact, everything, custom, presets"
         case .parts:
             "Parts of the bar, order, hide, launcher, app menus, desktops, apps, menu bar icons and controls, clock, when space is short, priority, "
@@ -198,6 +201,7 @@ private struct GeneralPage: View {
 
     var body: some View {
         if !state.conflicts.isEmpty { Section { ConflictNote(state: state) } }
+        HidingSection(settings: settings).settingsTopic(.hiding)
         Section {
             Toggle("Open at login", isOn: Binding(get: { state.opensAtLogin }, set: { isOn in
                 problem = LoginItem.set(isOn)
@@ -333,14 +337,7 @@ private struct AppsPage: View {
             }
         }
         if settings.value.hoverShows == .previews {
-            LabeledContent("Previews open after") {
-                HStack {
-                    Slider(value: $settings.value.hoverDelay, in: 0.1...1.5).labelsHidden().accessibilityLabel("Previews open after")
-                        .accessibilityValue("\(settings.value.hoverDelay, format: .number.precision(.fractionLength(1...2))) seconds")
-                    Text("\(settings.value.hoverDelay, format: .number.precision(.fractionLength(1...2))) s")
-                        .monospacedDigit().frame(width: 48, alignment: .trailing).accessibilityHidden(true)
-                }
-            }
+            SecondsSlider("Previews open after", $settings.value.hoverDelay, 0.1...1.5)
         }
         RestoreDefaults(settings: settings) { value in
             let standard = UniBarSettings()
@@ -511,8 +508,10 @@ private struct WindowsPage: View {
 
     var body: some View {
         Section {
-            Toggle("Keep windows above the bar", isOn: $settings.value.keepClear)
-            if settings.value.keepClear {
+            Toggle("Keep windows above the bar", isOn: $settings.value.keepClear).disabled(settings.value.autoHide)
+            if settings.value.autoHide {
+                Text("Windows can use the whole screen while the bar hides itself.").font(.callout).foregroundStyle(.secondary)
+            } else if settings.value.keepClear {
                 DisclosureGroup("Apps that may cover it") {
                     ForEach(settings.value.keepClearSkips, id: \.self) { id in
                         LabeledContent(Self.name(id)) { Button("Remove") { settings.value.keepClearSkips.removeAll { $0 == id } } }

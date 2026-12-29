@@ -24,7 +24,8 @@ import UniBarCore
         last.append(ActionItem("Component Gallery") { ControlWindow.shared.show(app: app) })
         #endif
         last.append(ActionItem("Quit UniBar") { NSApp.terminate(nil) })
-        pop([[.item("Size", size), .item("Names", names), .item("Show", shows)],
+        let hiding = ActionItem("Hide Bar Automatically", isOn: settings.value.autoHide) { settings.value.autoHide.toggle() }
+        pop([[hiding], [.item("Size", size), .item("Names", names), .item("Show", shows)],
              [ActionItem("Mission Control") { app.desktops.missionControl() }, ActionItem("Show Desktop") { app.desktops.showDesktop() }]
                 + (app.canShowMenuBar ? [ActionItem("Show macOS Menu Bar") { app.showMenuBar() }] : []), last], above: anchor)
     }

@@ -9,7 +9,10 @@ import UniBarCore
     enum Click: String { case normal, right, option }
 
     /// The icon whose window is open now.
-    private(set) var openID: String?
+    private(set) var openID: String? { didSet { if openID != nil { isOpening = false } } }
+    /// An icon was clicked, and its app has not shown anything yet. It ends by itself, because some apps show nothing.
+    private(set) var isOpening = false
+    @ObservationIgnored private var expecting: Task<Void, Never>?
     /// Called once when a right click has opened nothing.
     @ObservationIgnored var nothingOpened: ((String) -> Void)?
     /// The icon whose window was seen last, and when.
@@ -41,6 +44,12 @@ import UniBarCore
     }
 
     func open(_ icon: TrayIcon, _ click: Click, from anchor: Anchor) {
+        isOpening = true
+        expecting?.cancel()
+        expecting = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            if !Task.isCancelled { self?.isOpening = false }
+        }
         if icon.pillOwner != nil {
             PillPanel.shared.changed = { [weak self] in self?.openID = $0 }
             if PillPanel.shared.clicked(icon, from: anchor) { return }          // otherwise there is only one desktop

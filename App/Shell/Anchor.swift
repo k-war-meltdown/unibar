@@ -145,8 +145,20 @@ final class CatcherView: NSView {
         addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
         super.updateTrackingAreas()
     }
-    override func mouseEntered(with event: NSEvent) { setHovered(true); actions.hover?(true, anchor) }
-    override func mouseExited(with event: NSEvent) { setHovered(false); actions.hover?(false, anchor) }
+    override func mouseEntered(with event: NSEvent) {
+        if (window as? BarPanel)?.isTucked == true { return }
+        hover(true)
+    }
+    override func mouseExited(with event: NSEvent) { hover(false) }
+    private var isInside = false
+    /// The bar itself has come or gone under a resting pointer, and macOS tells nothing then. What is known already is not told twice,
+    /// or a preview would open after the click that was meant to stop it.
+    func refreshHover(_ inside: Bool) { if inside != isInside { hover(inside) } }
+    private func hover(_ inside: Bool) {
+        isInside = inside
+        setHovered(inside)
+        actions.hover?(inside, anchor)
+    }
 
     override func mouseDown(with event: NSEvent) {
         Self.lastPress = event.eventNumber

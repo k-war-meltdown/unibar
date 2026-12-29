@@ -5,7 +5,10 @@ import UniBarCore
 
 /// The space at the bottom of every display that belongs to the bar.
 enum Reserved {
-    static func height(_ settings: UniBarSettings) -> CGFloat {
+    /// What windows have to leave free. A bar that hides itself needs nothing.
+    static func height(_ settings: UniBarSettings) -> CGFloat { settings.autoHide ? 0 : bar(settings) }
+    /// Where the bar is while it shows.
+    static func bar(_ settings: UniBarSettings) -> CGFloat {
         BarGeometry(display: .zero, height: Metrics(size: settings.size).barHeight,
                     sideMargin: settings.edgeToEdge ? 0 : CGFloat(settings.sideMargin),
                     bottomMargin: settings.edgeToEdge ? 0 : CGFloat(settings.bottomMargin)).reserved
@@ -62,9 +65,12 @@ enum DisplayBounds {
         }
     }
 
+    /// The bar stays again after it has been hiding, so the windows that used its place make room.
+    func checkAll() { if isRunning { windows.windows.forEach(check) } }
+
     private func check(_ window: WindowInfo) {
         let id = window.id, node = window.node, pid = window.pid
-        guard settings.value.keepClear, window.isStandard, !window.isFullScreen, !window.isMinimized, pid != getpid(),
+        guard settings.value.keepsWindowsClear, window.isStandard, !window.isFullScreen, !window.isMinimized, pid != getpid(),
               !stubborn.contains(id), quietUntil[id].map({ $0 < .now }) ?? true, !isSkipped(pid) else { return }
         pending[id]?.cancel()
         pending[id] = Task { [weak self] in

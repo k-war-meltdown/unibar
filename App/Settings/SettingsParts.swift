@@ -61,6 +61,52 @@ struct SettingsSlider: View {
     }
 }
 
+/// A slider for a time, with the time beside it.
+struct SecondsSlider: View {
+    let title: String
+    let value: Binding<Double>
+    let range: ClosedRange<Double>
+    /// The word for no time at all.
+    var zero = ""
+
+    init(_ title: String, _ value: Binding<Double>, _ range: ClosedRange<Double>, zero: String = "") {
+        (self.title, self.value, self.range, self.zero) = (title, value, range, zero)
+    }
+    private var number: String { value.wrappedValue.formatted(.number.precision(.fractionLength(1...2))) }
+    private var isZero: Bool { !zero.isEmpty && value.wrappedValue < 0.005 }
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack {
+                Slider(value: value, in: range).labelsHidden().accessibilityLabel(title).accessibilityValue(isZero ? zero : "\(number) seconds")
+                Text(isZero ? zero : "\(number) s").monospacedDigit().frame(width: 60, alignment: .trailing).accessibilityHidden(true)
+            }
+        }
+    }
+}
+
+/// The whole bar goes away and comes back at the bottom edge.
+struct HidingSection: View {
+    @Bindable var settings: SettingsStore
+
+    var body: some View {
+        Section {
+            Toggle("Hide the bar automatically", isOn: $settings.value.autoHide)
+            if settings.value.autoHide {
+                SecondsSlider("Show after", $settings.value.autoHideShowDelay, 0...1, zero: "At once")
+                SecondsSlider("Hide after", $settings.value.autoHideHideDelay, 0...3, zero: "At once")
+                SecondsSlider("Slide time", $settings.value.autoHideDuration, 0...0.6, zero: "None")
+                RestoreDefaults(settings: settings) { value in
+                    let standard = UniBarSettings()
+                    value.autoHideShowDelay = standard.autoHideShowDelay
+                    value.autoHideHideDelay = standard.autoHideHideDelay
+                    value.autoHideDuration = standard.autoHideDuration
+                }
+            }
+        } footer: { Text("Move the pointer to where the bar was to show it.") }
+    }
+}
+
 /// Shown only where a choice that needs it is on, and only as long as macOS has not allowed it.
 struct NeedsRecording: View {
     let state: SystemState

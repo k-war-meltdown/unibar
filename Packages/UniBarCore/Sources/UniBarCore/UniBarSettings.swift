@@ -36,6 +36,11 @@ public struct UniBarSettings: Codable, Equatable, Sendable {
     /// Only a floating bar has margins.
     public var sideMargin = 8.0
     public var bottomMargin = 6.0
+    /// The bar goes away by itself and comes back at the bottom edge. All times are in seconds.
+    public var autoHide = false
+    public var autoHideShowDelay = 0.0
+    public var autoHideHideDelay = 0.4
+    public var autoHideDuration = 0.2
 
     public var sectionOrder = SectionID.allCases
     public var hiddenSections: [SectionID] = []
@@ -109,6 +114,8 @@ public struct UniBarSettings: Codable, Equatable, Sendable {
 extension UniBarSettings {
     /// Also true for a floating bar without any space around it.
     public var touchesEdges: Bool { edgeToEdge || sideMargin < 0.5 && bottomMargin < 0.5 && roundness < 0.02 }
+    /// A bar that hides itself takes no space, so windows can use the whole screen.
+    public var keepsWindowsClear: Bool { keepClear && !autoHide }
     /// Names stand beside the icons, as far as there is room. This is the user's choice, not what fits right now.
     public var showsNames: Bool { titles != .none && windowButtons != .on }
 

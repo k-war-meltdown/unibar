@@ -224,7 +224,7 @@ import UniBarCore
         guard let drag else { return }
         let mouse = NSEvent.mouseLocation
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else { return }
-        let isOverBar = mouse.y <= screen.frame.minY + Reserved.height(settings.value)
+        let isOverBar = mouse.y <= screen.frame.minY + Reserved.bar(settings.value)
         if isShowing {
             let frame = PopoverCenter.shared.frame
             guard PopoverCenter.shared.openID == Self.popover, isOverBar || frame.insetBy(dx: -40, dy: -40).contains(mouse) else {
@@ -242,10 +242,13 @@ import UniBarCore
         }
     }
 
-    /// The button of the bar closest to the pointer.
+    /// A hidden bar has come in below a window that is held still.
+    func barShown() { pointerMoved() }
+
+    /// The button of the bar closest to the pointer. A hidden bar has none, so the layouts wait until it shows.
     private func anchor(on screen: NSScreen, near x: CGFloat) -> Anchor? {
         ItemRegistry.shared.entries.values.map(\.anchor)
-            .filter { $0.screen == screen && $0.view?.window?.frame.minY == screen.frame.minY }
+            .filter { $0.screen == screen && $0.view?.window?.frame.minY == screen.frame.minY && ($0.view?.window as? BarPanel)?.isTucked != true }
             .min { abs($0.frame.midX - x) < abs($1.frame.midX - x) }
     }
 

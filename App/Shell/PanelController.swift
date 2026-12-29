@@ -21,6 +21,7 @@ final class BarContainerView: NSView {
         self.geometry = geometry
         self.content = content
         super.init(frame: NSRect(origin: .zero, size: geometry.panel.size))
+        wantsLayer = true
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect], owner: self))
     }
     required init?(coder: NSCoder) { nil }
@@ -48,6 +49,32 @@ final class BarContainerView: NSView {
         if material == .plain { content.frame = frame }
     }
 
+    /// Slides the whole bar out of its window, or back in. Only the picture moves: macOS animates it outside of UniBar, so a busy
+    /// moment cannot make it stutter, and clicks and menus already have their final places. It can turn around at any time.
+    func slide(away: Bool, duration: Double, done: @escaping @MainActor () -> Void) {
+        guard let layer else { done(); return }
+        let depth = geometry.panel.height + 8          // the glass has a soft edge
+        let from = layer.presentation()?.sublayerTransform ?? layer.sublayerTransform
+        let to = CATransform3DMakeTranslation(0, away ? -depth : 0, 0)
+        let time = AutoHide.duration(duration, distance: abs(to.m42 - from.m42) / depth)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        CATransaction.setCompletionBlock { MainActor.assumeIsolated { done() } }
+        layer.sublayerTransform = to
+        layer.removeAnimation(forKey: "slide")
+        if time > 0, from.m42 != to.m42 {
+            let move = CABasicAnimation(keyPath: "sublayerTransform")
+            move.fromValue = NSValue(caTransform3D: from)
+            move.toValue = NSValue(caTransform3D: to)
+            move.duration = time
+            // In: fast at first, then it settles gently. Out: it leaves softly.
+            move.timingFunction = away ? CAMediaTimingFunction(name: .easeInEaseOut) : CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.25, 1)
+            move.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            layer.add(move, forKey: "slide")
+        }
+        CATransaction.commit()
+    }
+
     /// Clicks at the edges land on the nearest item: items leave 4 points free above and below, and 8 at the ends.
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let spot = geometry.itemPoint(point) else { return nil }
@@ -67,32 +94,21 @@ final class BarContainerView: NSView {
     }
 }
 
-/// Notices the pointer resting at the bottom edge of a full-screen app.
-final class EdgeView: NSView {
-    var onRest: () -> Void = {}
-    private var waiting: Task<Void, Never>?
-    override func updateTrackingAreas() {
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
-    }
-    override func mouseEntered(with event: NSEvent) {
-        waiting = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            if !Task.isCancelled { self?.onRest() }
-        }
-    }
-    override func mouseExited(with event: NSEvent) { waiting?.cancel() }
-}
-
 /// One bar for each display.
 @MainActor final class PanelController {
     @MainActor private final class Bar {
         let panel = BarPanel()
-        let edge = BarPanel()
         let layout: BarLayout
         let container: BarContainerView
-        var isAway = false
-        var leaving: Task<Void, Never>?
+        var display = NSRect.zero
+        /// The bar comes and goes: the user wants that everywhere, or its display shows a full-screen app.
+        var hides = false
+        var isFull = false
+        var rule = AutoHide(showDelay: 0, hideDelay: 0)
+        var waiting: Task<Void, Never>?
+        /// Counts the slides, so the end of an old one changes nothing.
+        var slides = 0
+        var isSliding = false
         init(layout: BarLayout, container: BarContainerView) { self.layout = layout; self.container = container }
     }
 
@@ -101,6 +117,7 @@ final class EdgeView: NSView {
     private var observers: [NSObjectProtocol] = []
     private var fullScreen: NSKeyValueObservation?
     private var lastShape: Shape?
+    private var monitors: [Any] = []
 
     private struct Shape: Equatable {
         let size: BarSize
@@ -109,6 +126,7 @@ final class EdgeView: NSView {
         let side, bottom, roundness: Double
         let guardInFullScreen: Bool
         let material: BarGlass
+        let autoHide: Bool
     }
 
     init(app: AppState) { self.app = app }
@@ -118,10 +136,23 @@ final class EdgeView: NSView {
             [weak self] _ in MainActor.assumeIsolated { self?.rebuild() }
         })
         observers.append(NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) {
-            [weak self] _ in MainActor.assumeIsolated { self?.checkFullScreen() }
+            [weak self] _ in MainActor.assumeIsolated { self?.checkHiding() }
         })
-        fullScreen = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in Task { @MainActor in self?.checkFullScreen() } }
+        fullScreen = NSApp.observe(\.currentSystemPresentationOptions) { [weak self] _, _ in Task { @MainActor in self?.checkHiding() } }
         followSettings()
+        followLock()
+    }
+
+    /// Something has opened or closed. During a menu the pointer's events go to the menu alone, so this has to tell the bars.
+    private func followLock() {
+        let item = withObservationTracking {
+            _ = (BarLock.shared.isLocked, app.tray.opener.openID, app.tray.opener.isOpening)
+            return BarLock.shared.openItem
+        } onChange: { [weak self] in Task { @MainActor in self?.followLock() } }
+        // What opens from a hidden bar brings its bar along: a shortcut, VoiceOver, or a note.
+        if let item, let id = ItemRegistry.shared.entries.first(where: { ObjectIdentifier($0.value.anchor) == item })?.key,
+           let (display, bar) = bars.first(where: { id.hasPrefix("\($0.key)/") }), bar.rule.isHidden { call(display, bar) }
+        followAll()
     }
 
     /// Rebuilds when a setting that changes the bar's shape changes.
@@ -129,12 +160,14 @@ final class EdgeView: NSView {
         let shape = withObservationTracking {
             let s = app.settings.value
             return Shape(size: s.size, look: s.look, edgeToEdge: s.edgeToEdge, side: s.sideMargin, bottom: s.bottomMargin,
-                         roundness: s.roundness, guardInFullScreen: s.guardInFullScreen, material: s.material)
+                         roundness: s.roundness, guardInFullScreen: s.guardInFullScreen, material: s.material, autoHide: s.autoHide)
         } onChange: { [weak self] in Task { @MainActor in self?.followSettings() } }
         // Settings are one observable value. Changes to pins, usage counts, etc. must not reposition panels.
         guard lastShape != shape else { return }
+        let stays = lastShape?.autoHide == true && !shape.autoHide
         lastShape = shape
         rebuild()       // outside the tracking, or everything it reads would count as a setting
+        if stays { app.keeper.checkAll() }
     }
 
     static func id(of screen: NSScreen) -> CGDirectDisplayID? {
@@ -159,18 +192,18 @@ final class EdgeView: NSView {
             bar.container.geometry = geometry
             bar.container.show(s.material)
             bar.container.place(geometry.glass, corner: s.touchesEdges ? 0 : metrics.corner)
-            if !bar.isAway, bar.panel.frame != geometry.panel { bar.panel.setFrame(geometry.panel, display: true) }
-            bar.edge.setFrame(NSRect(x: screen.frame.minX, y: screen.frame.minY, width: screen.frame.width, height: PointerGuard.edgeStrip),
-                              display: false)
+            bar.display = screen.frame
+            if bar.panel.frame != geometry.panel { bar.panel.setFrame(geometry.panel, display: true) }
+            if bar.rule.isHidden, !bar.isSliding { bar.container.slide(away: true, duration: 0) {} }       // a new size has a new way out
             if bar.layout.width != geometry.glass.width { bar.layout.width = geometry.glass.width; bar.layout.update() }
         }
         for (id, bar) in bars where !seen.contains(id) {
             bar.layout.stop()
+            bar.waiting?.cancel()
             bar.panel.orderOut(nil)
-            bar.edge.orderOut(nil)
             bars[id] = nil
         }
-        checkFullScreen()
+        checkHiding()
     }
 
     private func make(_ id: CGDirectDisplayID, _ geometry: BarGeometry) -> Bar {
@@ -181,10 +214,15 @@ final class EdgeView: NSView {
         let container = BarContainerView(geometry: geometry, content: host)
         let bar = Bar(layout: layout, container: container)
         container.onMenu = { [app] in ItemMenu.bar(app, above: $0) }
-        container.onMove = { DockLens.shared.moved(to: $0, on: "\(id)/") }
+        container.onMove = { [weak self, weak bar] point in
+            guard let self, let bar else { return }
+            if bar.hides { follow(id, bar) }
+            // The icons grow only when the bar stands still, or they would rise before it is there.
+            if !bar.panel.isTucked, !bar.isSliding { DockLens.shared.moved(to: point, on: "\(id)/") }
+        }
         container.onExit = { [weak self, weak bar] in
             DockLens.shared.left("\(id)/")
-            if let bar { self?.pointerLeft(bar, id) }
+            if let bar { self?.follow(id, bar) }
         }
         bar.panel.contentView = container
         bar.panel.isMovable = false
@@ -192,14 +230,10 @@ final class EdgeView: NSView {
         bar.panel.ignoresMouseEvents = false      // said explicitly, or clicks fall through the transparent strip
         bar.panel.setFrame(geometry.panel, display: true)
         bar.panel.orderFrontRegardless()
-        let edgeView = EdgeView()
-        edgeView.onRest = { [weak self, weak bar] in if let bar { self?.slide(bar, away: false); self?.pointerLeft(bar, id) } }
-        bar.edge.contentView = edgeView
-        bar.edge.ignoresMouseEvents = false
         return bar
     }
 
-    // MARK: Full screen
+    // MARK: Hiding
 
     private func isFullScreen(_ id: CGDirectDisplayID) -> Bool {
         let uuid = CGDisplayCreateUUIDFromDisplayID(id).map { CFUUIDCreateString(nil, $0.takeRetainedValue()) as String }
@@ -211,40 +245,121 @@ final class EdgeView: NSView {
         return NSApp.currentSystemPresentationOptions.contains(.fullScreen)
     }
 
-    private func checkFullScreen() {
+    /// Which bars come and go now. A full-screen app hides its bar at once, whatever the settings say.
+    private func checkHiding() {
         var any = false
         for (id, bar) in bars {
-            let full = isFullScreen(id)
+            let full = isFullScreen(id), hides = full || app.settings.value.autoHide
             any = any || full
-            if full { bar.edge.orderFrontRegardless() } else { bar.edge.orderOut(nil) }
-            if full != bar.isAway { slide(bar, away: full) }
+            let entersFull = full && !bar.isFull
+            (bar.isFull, bar.hides) = (full, hides)
+            if hides, !entersFull { follow(id, bar) } else {
+                bar.waiting?.cancel()
+                let wasHidden = bar.rule.isHidden
+                if hides { bar.rule.hide() } else { bar.rule.show(until: 0) }
+                if wasHidden != bar.rule.isHidden { slide(id, bar) }
+            }
         }
+        watchPointer(bars.values.contains(where: \.hides))
         app.bars.wantTopBar(any && !app.settings.value.guardInFullScreen, for: "full screen")
     }
 
-    private func slide(_ bar: Bar, away: Bool) {
-        bar.leaving?.cancel()
-        bar.isAway = away
-        let shown = bar.container.geometry.panel, hidden = shown.offsetBy(dx: 0, dy: -shown.height)
-        bar.panel.ignoresMouseEvents = away
-        if away { DockLens.shared.stop(); HoverLabel.shared.hide() }
-        let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if still { bar.panel.setFrame(shown, display: true) }
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = still ? 0.15 : 0.2
-            bar.panel.animator().alphaValue = away ? 0 : 1
-            if !still { bar.panel.animator().setFrame(away ? hidden : shown, display: true) }
+    /// Listens to the pointer only while a bar can hide. Nothing lies over the edge, so the user's app keeps its clicks there.
+    private func watchPointer(_ isOn: Bool) {
+        guard isOn == monitors.isEmpty else { return }
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors = []
+        guard isOn else { return }
+        let kinds: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDragged, .leftMouseUp]
+        if let other = NSEvent.addGlobalMonitorForEvents(matching: kinds, handler: { [weak self] _ in
+            MainActor.assumeIsolated { self?.followAll() }
+        }) { monitors.append(other) }
+        if let own = NSEvent.addLocalMonitorForEvents(matching: kinds, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.followAll() }
+            return event
+        }) { monitors.append(own) }
+    }
+
+    private func followAll() { for (id, bar) in bars where bar.hides { follow(id, bar) } }
+
+    /// Asks the rule what the pointer means for this bar, and looks again when the rule says so.
+    private func follow(_ id: CGDirectDisplayID, _ bar: Bar) {
+        bar.waiting?.cancel()
+        bar.waiting = nil
+        guard bar.hides else { return }
+        let s = app.settings.value, mouse = NSEvent.mouseLocation, now = ProcessInfo.processInfo.systemUptime
+        // Without the setting, a full-screen app has UniBar's own times.
+        bar.rule.setDelays(show: s.autoHide ? s.autoHideShowDelay : 0.15, hide: s.autoHide ? s.autoHideHideDelay : 0.6)
+        // The user's own hiding reacts to the whole place of the bar. A full-screen app without it keeps that place for its own controls.
+        let isAtEdge = AutoHide.isAtEdge(mouse, of: bar.display, isGuarded: app.bars.machine.guardRunning,
+                                         barHeight: s.autoHide ? bar.panel.frame.height : 0)
+        let pointer = AutoHide.Pointer(isAtEdge: isAtEdge, isOverBar: bar.panel.frame.contains(mouse), isPressed: NSEvent.pressedMouseButtons != 0,
+                                       isPassage: isAtEdge && AutoHide.isPassage(mouse, of: bar.display, displays: bars.values.map(\.display)))
+        let lock = BarLock.shared, opener = app.tray.opener
+        let isHeld = lock.isLocked || lock.openItem != nil || ItemRegistry.shared.focused != nil || opener.openID != nil || opener.isOpening
+        let wasHidden = bar.rule.isHidden, next = bar.rule.update(pointer, isHeld: isHeld, now: now)
+        if wasHidden != bar.rule.isHidden { slide(id, bar) }
+        guard let next else { return }
+        bar.waiting = Task { [weak self, weak bar] in
+            try? await Task.sleep(for: .seconds(max(next - now, 0.001)), tolerance: .milliseconds(5))
+            if !Task.isCancelled, let bar { self?.follow(id, bar) }
         }
     }
 
-    private func pointerLeft(_ bar: Bar, _ id: CGDirectDisplayID) {
-        guard !bar.isAway, isFullScreen(id) else { return }
-        bar.leaving?.cancel()
-        bar.leaving = Task { [weak self, weak bar] in
-            repeat { try? await Task.sleep(for: .milliseconds(600)) } while !Task.isCancelled && (BarLock.shared.isLocked || ItemRegistry.shared.focused != nil)
-            guard !Task.isCancelled, let self, let bar, !bar.panel.frame.contains(NSEvent.mouseLocation), isFullScreen(id) else { return }
-            slide(bar, away: true)
+    /// Brings the picture to what the rule says.
+    private func slide(_ id: CGDirectDisplayID, _ bar: Bar) {
+        let away = bar.rule.isHidden, panel = bar.panel
+        let isStill = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, duration = app.settings.value.autoHideDuration
+        bar.slides += 1
+        bar.isSliding = true
+        panel.isTucked = away
+        if away {
+            let isBusyElsewhere = bars.values.contains { $0 !== bar && !$0.rule.isHidden && $0.panel.frame.contains(NSEvent.mouseLocation) }
+            if !isBusyElsewhere { DockLens.shared.stop(); HoverLabel.shared.hide() }
+            hover(bar, nil)
         }
+        let done: @MainActor () -> Void = { [weak self, weak bar, number = bar.slides] in
+            guard let self, let bar, bar.slides == number else { return }
+            bar.isSliding = false
+            if away { bar.container.slide(away: true, duration: 0) {}; Self.fade(bar.panel, to: 0, duration: 0); return }
+            app.snapper.barShown()
+            let mouse = NSEvent.mouseLocation
+            // A drag tells the items by itself, and no preview should open in the middle of it.
+            guard bar.panel.frame.contains(mouse), NSEvent.pressedMouseButtons == 0 else { return }
+            hover(bar, mouse)
+            DockLens.shared.moved(to: mouse, on: "\(id)/")
+        }
+        if isStill {
+            if !away { bar.container.slide(away: false, duration: 0) {} }
+            Self.fade(panel, to: away ? 0 : 1, duration: min(duration, 0.15), done: done)
+        } else {
+            Self.fade(panel, to: 1, duration: 0)
+            bar.container.slide(away: away, duration: duration, done: done)
+        }
+    }
+
+    private static func fade(_ panel: NSPanel, to alpha: CGFloat, duration: Double, done: @escaping @MainActor () -> Void = {}) {
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            panel.animator().alphaValue = alpha
+        }, completionHandler: { MainActor.assumeIsolated { done() } })
+    }
+
+    /// Marks the item under the pointer. Nil takes every mark away.
+    private func hover(_ bar: Bar, _ mouse: NSPoint?) {
+        for name in ItemRegistry.shared.ordered(on: bar.panel) {
+            guard let anchor = ItemRegistry.shared.entries[name]?.anchor, let view = anchor.view as? CatcherView else { continue }
+            if let mouse { if anchor.touchFrame.contains(mouse) { view.refreshHover(true) } } else { view.refreshHover(false) }
+        }
+    }
+
+    /// For the keyboard: the bar comes at once, and stays until what was opened has had its time.
+    private func call(_ id: CGDirectDisplayID, _ bar: Bar) {
+        guard bar.hides else { return }
+        let wasHidden = bar.rule.isHidden
+        bar.rule.show(until: ProcessInfo.processInfo.systemUptime + 1)
+        if wasHidden { slide(id, bar) }
+        follow(id, bar)
     }
 
     // MARK: Keyboard
@@ -257,10 +372,8 @@ final class EdgeView: NSView {
     /// Opens an item by its name on the display in use, for the keyboard shortcuts.
     func press(_ name: String) {
         guard let bar = mainBar, let id = bars.first(where: { $0.value === bar })?.key else { return }
-        let wasAway = bar.isAway
-        if wasAway { slide(bar, away: false) }
+        call(id, bar)
         Task {
-            if wasAway { try? await Task.sleep(for: .milliseconds(250)) }       // the popover needs the bar in its place
             guard bars[id] === bar else { return }
             let registry = ItemRegistry.shared
             if let entry = registry.entries["\(id)/\(name)"] {
@@ -272,7 +385,6 @@ final class EdgeView: NSView {
                 defer { center.isByKeyboard = false }
                 center.toggle("launcher", from: anchor, keyboard: true) { LauncherView(app: app, anchor: anchor) }
             }
-            pointerLeft(bar, id)
         }
     }
 
@@ -281,7 +393,7 @@ final class EdgeView: NSView {
         guard let bar = mainBar else { return }
         let registry = ItemRegistry.shared
         guard let first = registry.ordered(on: bar.panel).first else { return }
-        if bar.isAway { slide(bar, away: false) }
+        if let id = bars.first(where: { $0.value === bar })?.key { call(id, bar) }
         bar.panel.makeKey()
         focus(first)
         bar.panel.lostKeyboard = { [weak self, weak bar] in if let bar { self?.endKeyboard(bar) } }       // a click somewhere else
@@ -296,6 +408,7 @@ final class EdgeView: NSView {
             case 48: focus(Self.group(from: index, in: items, isBack: event.modifierFlags.contains(.shift)))
             case 36, 49, 76, 126:                       // Up opens the menu, as in the Dock
                 if let anchor = registry.entries[focused]?.anchor {
+                    if let id = bars.first(where: { $0.value === bar })?.key { call(id, bar) }        // it stays until the item has opened
                     leaveKeyboard(bar)
                     let wantsMenu = event.keyCode == 126 || event.modifierFlags.contains(.control)
                     if wantsMenu, let menu = anchor.actions.options ?? anchor.actions.secondary { menu(anchor) } else if wantsMenu, anchor.actions.press == nil,
@@ -341,6 +454,6 @@ final class EdgeView: NSView {
         bar.panel.lostKeyboard = nil
         bar.panel.keyHandler = nil
         ItemRegistry.shared.focused = nil
-        if let id = bars.first(where: { $0.value === bar })?.key { pointerLeft(bar, id) }
+        if let id = bars.first(where: { $0.value === bar })?.key { follow(id, bar) }
     }
 }

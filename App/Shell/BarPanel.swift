@@ -6,6 +6,8 @@ final class BarPanel: NSPanel {
     var keyHandler: ((NSEvent) -> Bool)?
     /// Set on a popover that fades out: the user's app has the keyboard back already.
     var refusesKeyboard = false
+    /// The bar has slid out of its window. The window stays where it is, so everything that opens above the bar finds its place at once.
+    var isTucked = false { didSet { ignoresMouseEvents = isTucked } }
     /// Called when the keyboard goes to another window.
     var lostKeyboard: (() -> Void)?
 

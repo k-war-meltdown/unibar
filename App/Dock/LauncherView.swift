@@ -6,6 +6,7 @@ import UniBarCore
 /// arranges windows and flips switches.
 struct LauncherView: View {
     @State private(set) var model: ContinueModel
+    private var hover: LauncherHover { model.hover }
     @State private var byPointer = false
     @State private var inspecting = false
     @FocusState private var isFocused: Bool
@@ -48,7 +49,7 @@ struct LauncherView: View {
             .accessibilityHidden(inspecting)
             .overlay {
                 if inspecting, let file = model.selectedFile {
-                    LauncherDetails(file: file, model: model) { inspecting = false; isFocused = true }.id(file.path)
+                    LauncherDetails(file: file, model: model) { hover.hold(); inspecting = false; isFocused = true }.id(file.path)
                 }
             }
             if let hidden = model.hidden {
@@ -67,17 +68,18 @@ struct LauncherView: View {
         .onAppear {
             isFocused = true
             PopoverCenter.shared.onEscape = { [weak search = model, state = $inspecting] in
-                if state.wrappedValue { state.wrappedValue = false; return true }
+                if state.wrappedValue { search?.hover.hold(); state.wrappedValue = false; return true }
                 guard let search, !search.query.isEmpty else { return false }
                 search.query = ""
                 return true
             }
         }
         .task { await model.appear() }
-        .onDisappear { model.disappear() }
-        .onChange(of: model.query) { inspecting = false; byPointer = false }
-        .onChange(of: model.scope) { inspecting = false; byPointer = false }
+        .onDisappear { hover.cancel(); model.disappear() }
+        .onChange(of: model.query) { hover.cancel(); inspecting = false; byPointer = false }
+        .onChange(of: model.scope) { hover.cancel(); inspecting = false; byPointer = false }
         .onChange(of: model.selectedFile) { if model.selectedFile == nil { inspecting = false } }
+        .onChange(of: app.apps.entries) { if !model.text.isEmpty || !model.isPage || !app.settings.value.launcherPinned.isEmpty { model.update(keeps: true) } }
         .onChange(of: app.catalog.apps) { model.update(keeps: true) }
         .onChange(of: app.work.others) { model.update(keeps: true) }
         .onChange(of: app.windows.rows) { model.update(keeps: true) }
@@ -132,12 +134,21 @@ struct LauncherView: View {
     }
 
     private var field: some View {
-        SearchField(prompt: "Search apps, windows, files, and commands", text: $model.query, isFocused: $isFocused, move: { model.move($0) }, submit: { model.open() }) {
-            if model.selectedFile != nil {
-                Button { inspecting.toggle(); isFocused = true } label: {
-                    Image(systemName: inspecting ? "info.circle.fill" : "info.circle").font(.title3).frame(width: 26, height: 26)
+        SearchField(prompt: "Search apps, windows, files, and commands", text: $model.query, isFocused: $isFocused,
+                    move: { model.move($0) }, submit: { model.open() }) {
+            if let file = model.selectedFile {
+                Button {
+                    hover.hold()
+                    if let id = model.selected { _ = model.point(at: id) }
+                    inspecting.toggle()
+                    isFocused = true
+                } label: {
+                    Label(inspecting ? "Back" : "Info", systemImage: inspecting ? "chevron.backward" : "info.circle")
+                        .font(.callout.weight(.medium)).fixedSize().padding(.horizontal, 7).frame(height: 24)
+                        .background(.primary.opacity(0.065), in: Capsule()).contentShape(.capsule)
                 }
-                .buttonStyle(.plain).keyboardShortcut("i").help("File details (⌘I)").accessibilityLabel("File details")
+                .buttonStyle(.plain).keyboardShortcut("i").help("\(file.name) (⌘I)")
+                .accessibilityLabel(inspecting ? "Back to results" : "Info for \(file.name)")
             }
             if model.text.isEmpty, model.state == .ready {
                 Button { model.showsApps.toggle(); isFocused = true } label: {
@@ -171,12 +182,36 @@ struct LauncherView: View {
         LauncherRow(item: item, model: model)
             .contentShape(.rect)
             .onTapGesture { model.open(item) }
-            .onContinuousHover { if case .active = $0, model.point(at: item.id) { byPointer = true } }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(model.spoken(item))
             .accessibilityAddTraits(item.id == model.selected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction { model.open(item) }
             .modifier(RowExtras(item: item, model: model))
+            .overlay(alignment: .trailing) {
+                if model.resultsAreCurrent, let row = model.file(item) {
+                    Button {
+                        hover.hold()
+                        guard model.resultsAreCurrent else { return }
+                        if model.point(at: item.id) { byPointer = true }
+                        guard model.selectedFile?.path == row.path else { return }
+                        inspecting = true
+                        isFocused = true
+                    } label: {
+                        Image(systemName: "info.circle").frame(width: 28, height: 28).contentShape(.rect)
+                    }
+                    .buttonStyle(.plain).foregroundStyle(item.id == model.selected ? .primary : .secondary)
+                    .padding(.trailing, 3).accessibilityLabel("Info for \(row.name)")
+                }
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    guard !inspecting else { return }
+                    hover.enter(item.id, model: model) { byPointer = true }
+                case .ended: hover.leave(item.id)
+                }
+            }
+            .onDisappear { hover.leave(item.id) }
             .id(item.id)
     }
 
@@ -322,6 +357,7 @@ private struct LauncherRow: View {
                     .frame(maxWidth: 170, alignment: .trailing).fixedSize(horizontal: detail.count < 24, vertical: false)
             }
         }
+        .padding(.trailing, model.file(item) == nil ? 0 : 24)
         .padding(.horizontal, Metrics.rowSide).frame(height: Metrics.tallRow)
         .background { RowShade(isChosen: item.id == model.selected) }
     }

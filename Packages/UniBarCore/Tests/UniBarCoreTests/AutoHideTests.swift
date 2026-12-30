@@ -76,6 +76,16 @@ struct AutoHideTests {
         _ = bar.update(away, isHeld: false, now: 9.4)
         #expect(bar.isHidden)
     }
+    @Test func earlierWakeAfterHoldReleaseDoesNotHideTooSoonOrRestartTheDelay() {
+        var bar = AutoHide(showDelay: 0, hideDelay: 0.5)
+        let check = bar.update(away, isHeld: true, now: 1)
+        #expect(check == 1 + AutoHide.heldCheck)
+        #expect(bar.update(away, isHeld: false, now: 1.05) == 1.55)
+        #expect(bar.update(away, isHeld: false, now: 1 + AutoHide.heldCheck) == 1.55)
+        #expect(!bar.isHidden)
+        #expect(bar.update(away, isHeld: false, now: 1.55) == nil)
+        #expect(bar.isHidden)
+    }
     @Test func aMenuElsewhereDoesNotBringItBack() {
         var bar = hidden()
         #expect(bar.update(away, isHeld: true, now: 1) == nil)

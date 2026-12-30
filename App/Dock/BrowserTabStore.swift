@@ -7,6 +7,7 @@ struct TabStrip: Equatable, Sendable {
     let children: [AXNode]
     let tabs: [AXNode]
     let offersPictures: Bool
+    let explicitTabs: [AXNode]
 }
 
 /// Only window and tab identities live here. No tab names, URLs or page content.
@@ -33,10 +34,6 @@ struct TabStrip: Equatable, Sendable {
         if schemes.contains(where: { ["https", "http"].contains($0.lowercased()) }) || WorkStore.browsers().contains(id) {
             let pid = application.processIdentifier
             browsers.insert(pid)
-            // Firefox initially exposes only the three window buttons.
-            if id.hasPrefix("org.mozilla.firefox") {
-                Task { await TabReader.shared.requestInterface(pid) }
-            }
         }
     }
 
@@ -57,9 +54,16 @@ struct TabStrip: Equatable, Sendable {
         }
         for window in targets where readers[window.node] == nil {
             let node = window.node, pid = window.pid
+            let firefox = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier?.hasPrefix("org.mozilla.firefox") == true
             readers[node] = Task { [weak self] in
+                var attempts = 0
                 var strip: TabStrip?
                 while !Task.isCancelled {
+                    // A request sent before Firefox creates its first window can be ignored.
+                    if firefox, strip == nil, attempts < 3 {
+                        attempts += 1
+                        await TabReader.shared.requestInterface(pid)
+                    }
                     let (result, picker) = await TabReader.shared.scan(node, cached: strip)
                     guard !Task.isCancelled else { return }
                     if self?.pickers[node] != picker { self?.pickers[node] = picker }
@@ -67,7 +71,8 @@ struct TabStrip: Equatable, Sendable {
                     strip = result
                     // Opening a background tab need not change the window title or selection.
                     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-                    try? await Task.sleep(for: .seconds(front ? 1 : 5))
+                    let initializing = firefox && result == nil && attempts < 3
+                    try? await Task.sleep(for: .seconds(front || initializing ? 1 : 5))
                 }
             }
         }
@@ -101,12 +106,21 @@ actor TabReader {
         }
         // Most refreshes need one request even when hundreds of tabs are open.
         if let cached, let current = read(cached.node), current.children == cached.children,
-           current.tabs.isEmpty || current.tabs == cached.tabs { return (cached, nil) }
+           current.tabs == cached.explicitTabs { return (cached, nil) }
         guard let result = BrowserTabs.find(in: window, read: read), let item = cache[result.strip] else { return (nil, picker) }
         var attributes: CFArray?
         if let first = result.tabs.first { AXUIElementCopyParameterizedAttributeNames(first.element, &attributes) }
         let pictures = (attributes as? [String])?.contains("AXTabThumbnail") == true
-        return (TabStrip(node: result.strip, children: item.children, tabs: result.tabs, offersPictures: pictures), nil)
+        return (TabStrip(node: result.strip, children: item.children, tabs: result.tabs, offersPictures: pictures, explicitTabs: item.tabs), nil)
+    }
+
+    func selected(_ node: AXNode) -> Bool {
+        for name in [kAXValueAttribute, kAXSelectedAttribute] {
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node.element, name as CFString, &value) == .success,
+               let flag = value as? NSNumber { return flag.boolValue }
+        }
+        return false
     }
 
     func title(_ node: AXNode) -> String? {

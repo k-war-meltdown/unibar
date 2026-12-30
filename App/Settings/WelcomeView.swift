@@ -1,11 +1,12 @@
 import SwiftUI
 import UniBarCore
 
-/// The first start in three pages: what UniBar is, the permission it needs, and the Dock.
+/// First run and the guide available from Settings.
 struct WelcomeView: View {
     let app: AppState
     let close: () -> Void
     @State private var page = 0
+    @State private var selectedMode: BarMode?
     @State private var state = SystemState()
 
     var body: some View {
@@ -14,7 +15,8 @@ struct WelcomeView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     switch page {
                     case 0: intro
-                    case 1: permission
+                    case 1: setup
+                    case 2: permission
                     default: hiding
                     }
                 }
@@ -24,9 +26,9 @@ struct WelcomeView: View {
             .scrollBounceBehavior(.basedOnSize)
             HStack {
                 HStack(spacing: 6) {
-                    ForEach(0..<3) { Circle().fill(Color.primary.opacity($0 == page ? 0.7 : 0.2)).frame(width: 7, height: 7) }
+                    ForEach(0..<4) { Circle().fill(Color.primary.opacity($0 == page ? 0.7 : 0.2)).frame(width: 7, height: 7) }
                 }
-                .accessibilityElement(children: .ignore).accessibilityLabel("Page \(page + 1) of 3")
+                .accessibilityElement(children: .ignore).accessibilityLabel("Page \(page + 1) of 4")
                 Spacer()
                 if page > 0 { Button("Back") { page -= 1 } }
                 buttons
@@ -36,13 +38,24 @@ struct WelcomeView: View {
         .task(id: app.isRunning) { if app.isRunning { await state.follow(app) } }
     }
 
-    /// Return always does what brings the user on. On the second page that is the permission, not skipping it.
+    /// Return always does what brings the user on. On the third page that is the permission, not skipping it.
     @ViewBuilder private var buttons: some View {
-        if page == 1, !app.permitted {
+        if page == 2, !app.permitted {
             Button("Not Now") { page += 1 }
             Button("Open Settings…") { Permission.ask() }.keyboardShortcut(.defaultAction)
+        } else if page == 3 {
+            Button("Done") {
+                let mode = proposedMode
+                if mode == app.bars.machine.mode { close() } else {
+                    OldBars.choose(mode, app: app) {
+                        if app.bars.machine.mode == mode { close() }
+                    }
+                }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(proposedMode != .native && !state.rescueReady && proposedMode != app.bars.machine.mode)
         } else {
-            Button(page == 2 ? "Done" : "Continue") { if page == 2 { close() } else { page += 1 } }.keyboardShortcut(.defaultAction)
+            Button("Continue") { page += 1 }.keyboardShortcut(.defaultAction)
         }
     }
 
@@ -61,16 +74,31 @@ struct WelcomeView: View {
         ConflictNote(state: state)
     }
 
+    @ViewBuilder private var setup: some View {
+        title("Choose your bar")
+        Text("Preview a setup, then click Apply. Click Continue to skip this step.")
+        SetupPicker(settings: app.settings)
+        Label("In the launcher, pause on a recent file and click Info or press ⌘I. Press Esc to return.", systemImage: "info.circle")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
     @ViewBuilder private var permission: some View {
         title("Let UniBar use menus and windows")
         AccessSteps(app: app, hasButton: false)
     }
 
+    private var proposedMode: BarMode {
+        selectedMode ?? BarSetup.suggestedMode(welcomeDone: app.settings.value.welcomeDone,
+                                               current: app.bars.machine.mode, rescueReady: state.rescueReady)
+    }
+
     @ViewBuilder private var hiding: some View {
         title("Hide the Dock and menu bar?")
-        HideChoice(app: app, state: state)
+        Text("Click Done to apply your choice. You can change it later in General settings.")
+            .font(.callout).foregroundStyle(.secondary)
+        HideChoice(app: app, state: state, selection: Binding(get: { proposedMode }, set: { selectedMode = $0 }))
         if !state.rescueReady { RescueStatus(state: state) }
-        MenuBarHint(app: app, state: state)
+        MenuBarHint(mode: proposedMode, state: state)
         LabeledContent("Emergency shortcut", value: KeyComboText.text(app.settings.value.shortcuts[ShortcutCenter.emergencyID] ?? ShortcutCenter.emergencyStandard))
             .foregroundStyle(.secondary)
     }
@@ -129,6 +157,7 @@ struct RescueStatus: View {
 struct HideChoice: View {
     let app: AppState
     let state: SystemState
+    @Binding var selection: BarMode
     static let all: [BarMode] = [.native, .unified, .enhanced]
 
     static func title(_ mode: BarMode) -> String {
@@ -151,10 +180,10 @@ struct HideChoice: View {
     }
 
     var body: some View {
-        Picker("Dock and menu bar", selection: Self.binding(app)) {
+        Picker("Dock and menu bar", selection: $selection) {
             ForEach(Self.all, id: \.self) { mode in
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(Self.title(mode) + (mode == .unified ? " (recommended)" : ""))
+                    Text(Self.title(mode) + (mode == .enhanced ? " (recommended)" : ""))
                     Text(Self.detail(mode)).font(.callout).foregroundStyle(.secondary)
                 }
                 .tag(mode).selectionDisabled(mode != .native && !state.rescueReady)
@@ -167,10 +196,10 @@ struct HideChoice: View {
 
 /// The menu bar's own auto-hide is the user's setting. UniBar only says where it is.
 struct MenuBarHint: View {
-    let app: AppState
+    let mode: BarMode
     let state: SystemState
     var body: some View {
-        if !state.topBarHides, app.bars.machine.mode != .native {
+        if !state.topBarHides, mode != .native {
             LabeledContent("The menu bar still shows. Set it to hide.") { Button("Open Menu Bar Settings…") { SettingsPage.menuBar.open() } }
         }
     }

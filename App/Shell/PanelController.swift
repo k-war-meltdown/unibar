@@ -106,6 +106,13 @@ final class BarContainerView: NSView {
         var isFull = false
         var rule = AutoHide(showDelay: 0, hideDelay: 0)
         var waiting: Task<Void, Never>?
+        var deadline: Double?
+
+        func cancelWait() {
+            waiting?.cancel()
+            waiting = nil
+            deadline = nil
+        }
         /// Counts the slides, so the end of an old one changes nothing.
         var slides = 0
         var isSliding = false
@@ -146,7 +153,7 @@ final class BarContainerView: NSView {
     /// Something has opened or closed. During a menu the pointer's events go to the menu alone, so this has to tell the bars.
     private func followLock() {
         let item = withObservationTracking {
-            _ = (BarLock.shared.isLocked, app.tray.opener.openID, app.tray.opener.isOpening)
+            _ = (BarLock.shared.isLocked, ItemRegistry.shared.focused, app.tray.opener.openID, app.tray.opener.isOpening)
             return BarLock.shared.openItem
         } onChange: { [weak self] in Task { @MainActor in self?.followLock() } }
         // What opens from a hidden bar brings its bar along: a shortcut, VoiceOver, or a note.
@@ -199,7 +206,7 @@ final class BarContainerView: NSView {
         }
         for (id, bar) in bars where !seen.contains(id) {
             bar.layout.stop()
-            bar.waiting?.cancel()
+            bar.cancelWait()
             bar.panel.orderOut(nil)
             bars[id] = nil
         }
@@ -254,7 +261,7 @@ final class BarContainerView: NSView {
             let entersFull = full && !bar.isFull
             (bar.isFull, bar.hides) = (full, hides)
             if hides, !entersFull { follow(id, bar) } else {
-                bar.waiting?.cancel()
+                bar.cancelWait()
                 let wasHidden = bar.rule.isHidden
                 if hides { bar.rule.hide() } else { bar.rule.show(until: 0) }
                 if wasHidden != bar.rule.isHidden { slide(id, bar) }
@@ -284,25 +291,42 @@ final class BarContainerView: NSView {
 
     /// Asks the rule what the pointer means for this bar, and looks again when the rule says so.
     private func follow(_ id: CGDirectDisplayID, _ bar: Bar) {
-        bar.waiting?.cancel()
-        bar.waiting = nil
-        guard bar.hides else { return }
+        guard bar.hides else { bar.cancelWait(); return }
         let s = app.settings.value, mouse = NSEvent.mouseLocation, now = ProcessInfo.processInfo.systemUptime
         // Without the setting, a full-screen app has UniBar's own times.
         bar.rule.setDelays(show: s.autoHide ? s.autoHideShowDelay : 0.15, hide: s.autoHide ? s.autoHideHideDelay : 0.6)
         // The user's own hiding reacts to the whole place of the bar. A full-screen app without it keeps that place for its own controls.
         let isAtEdge = AutoHide.isAtEdge(mouse, of: bar.display, isGuarded: app.bars.machine.guardRunning,
                                          barHeight: s.autoHide ? bar.panel.frame.height : 0)
-        let pointer = AutoHide.Pointer(isAtEdge: isAtEdge, isOverBar: bar.panel.frame.contains(mouse), isPressed: NSEvent.pressedMouseButtons != 0,
+        // Away from the edge a tucked bar only needs to clear a pending reveal.
+        if bar.rule.isHidden, !isAtEdge {
+            _ = bar.rule.update(.init(), isHeld: false, now: now)
+            bar.cancelWait()
+            return
+        }
+        let pointer = AutoHide.Pointer(isAtEdge: isAtEdge, isOverBar: bar.panel.frame.contains(mouse), isPressed: isAtEdge && NSEvent.pressedMouseButtons != 0,
                                        isPassage: isAtEdge && AutoHide.isPassage(mouse, of: bar.display, displays: bars.values.map(\.display)))
         let lock = BarLock.shared, opener = app.tray.opener
         let isHeld = lock.isLocked || lock.openItem != nil || ItemRegistry.shared.focused != nil || opener.openID != nil || opener.isOpening
         let wasHidden = bar.rule.isHidden, next = bar.rule.update(pointer, isHeld: isHeld, now: now)
         if wasHidden != bar.rule.isHidden { slide(id, bar) }
-        guard let next else { return }
+        guard let next else { bar.cancelWait(); return }
+        // Movement outside the bar usually leaves the deadline unchanged.
+        if let scheduled = bar.deadline, scheduled <= next, scheduled > now { return }
+        bar.cancelWait()
+        bar.deadline = next
         bar.waiting = Task { [weak self, weak bar] in
-            try? await Task.sleep(for: .seconds(max(next - now, 0.001)), tolerance: .milliseconds(5))
-            if !Task.isCancelled, let bar { self?.follow(id, bar) }
+            // The main actor may have been busy since the pointer event. Sleep only
+            // for the remaining delay, and never let a cancelled task clear its replacement.
+            let remaining = next - ProcessInfo.processInfo.systemUptime
+            if remaining > 0 {
+                do { try await Task.sleep(for: .seconds(remaining), tolerance: .milliseconds(5)) }
+                catch { return }
+            }
+            guard !Task.isCancelled, let bar, bar.deadline == next else { return }
+            bar.deadline = nil
+            bar.waiting = nil
+            self?.follow(id, bar)
         }
     }
 

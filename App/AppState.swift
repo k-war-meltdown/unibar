@@ -56,7 +56,7 @@ import UniBarCore
         tray = TrayScanner(settings: settings)
         focus = FocusStore(settings: settings)
         apps = AppStore(settings: settings)
-        catalog = AppCatalog(settings: settings)
+        catalog = AppCatalog()
         let windows = WindowStore(settings: settings)
         self.windows = windows
         news = NewsStore(windows: windows)

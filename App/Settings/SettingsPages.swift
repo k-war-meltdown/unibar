@@ -66,7 +66,7 @@ enum SettingsTopic: CaseIterable {
         case .hiding:
             "Hide the bar automatically, autohide, auto hide, hover, bottom edge, show, appear after, disappear after, delay, slide time, "
                 + "speed, animation, seconds, restore defaults"
-        case .layout: "Show, layout, compact, everything, custom, presets"
+        case .layout: "Show, layout, compact, everything, custom, presets, bar setup, Expanded, Standard"
         case .parts:
             "Parts of the bar, order, hide, launcher, app menus, desktops, apps, menu bar icons and controls, clock, when space is short, priority, "
                 + "restore defaults"
@@ -216,7 +216,7 @@ private struct GeneralPage: View {
                 ForEach(HideChoice.all, id: \.self) { Text(HideChoice.title($0)).tag($0).selectionDisabled($0 != .native && !state.rescueReady) }
             }
             if app.bars.machine.mode == .enhanced { Toggle("Also in full screen", isOn: $settings.value.guardInFullScreen) }
-            MenuBarHint(app: app, state: state)
+            MenuBarHint(mode: app.bars.machine.mode, state: state)
             if let message = app.bars.message { Text(message).font(.callout) }
             LabeledContent("If something did not come back") { Button("Restore") { OldBars.choose(.native, app: app); app.bars.restoreNow() } }
         } footer: { Text(HideChoice.detail(app.bars.machine.mode)) }
@@ -303,7 +303,7 @@ private struct AppsPage: View {
             place("Recent apps", $settings.value.recentApps)
             if settings.value.closedApps == .fold || settings.value.recentApps == .fold {
                 Toggle("Show more apps on hover", isOn: $settings.value.autoExpandApps)
-                Text("Hover over the arrow to show more apps. The row folds back when an app launches.")
+                Text("Hover over More Apps to expand the row. It folds back when you launch an app.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             LabeledContent("Folders") {

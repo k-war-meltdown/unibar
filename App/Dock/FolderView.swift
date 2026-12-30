@@ -382,6 +382,10 @@ struct FilePicture: View {
         .frame(width: side, height: side)
         .task(id: Request(url: url, modified: modified, side: side, scale: scale)) {
             picture = nil
+            icon = nil
+            // Rows scrolled out of view before the next frame need neither a file lookup nor Quick Look.
+            if side <= 64 { try? await Task.sleep(for: .milliseconds(16)) }
+            guard !Task.isCancelled else { return }
             icon = NSWorkspace.shared.icon(forFile: url.path)
             let loaded = await Self.load(url, side: side, scale: scale)
             guard !Task.isCancelled else { return }

@@ -5,11 +5,10 @@ import UniBarCore
 /// Files dropped on a folder of the bar go into it, as in the Dock. Nothing is ever replaced or deleted, and Undo brings everything back.
 @MainActor enum FolderMover {
     struct Work: Sendable {
-        var done: [(from: URL, to: URL)] = []
+        var done: [FolderTransfer] = []
         var trouble: (file: String, reason: String)?
         var copies = false
     }
-    private static let busyID = "folder-busy"
 
     /// Apps are not moved: dropping one keeps it in the bar, as before.
     static func target(_ folder: URL, name: String) -> DropTarget {
@@ -40,11 +39,12 @@ import UniBarCore
 
     private static func take(_ files: [URL], into folder: URL, name: String, copies: Bool, from anchor: Anchor) {
         let spot = FixedAnchor(frame: anchor.frame, like: anchor)
+        let busyID = "folder-busy-\(UUID())"
         let busy = Task {
             try? await Task.sleep(for: .milliseconds(700))
             guard !Task.isCancelled else { return }
             PopoverCenter.shared.show(busyID, from: spot) {
-                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("Copying to \(name)…").lineLimit(1) }
+                HStack(spacing: 8) { ProgressView().controlSize(.small); Text("\(copies ? "Copying" : "Moving") to \(name)…").lineLimit(1) }
                     .padding(.horizontal, Metrics.rowSide).frame(minHeight: Metrics.rowHeight)
             }
         }
@@ -69,14 +69,11 @@ import UniBarCore
         var work = Work(copies: copies || crosses(files, folder))
         for file in movable(files, folder) {
             let name = FolderDrop.name(file.lastPathComponent) { (try? disk.attributesOfItem(atPath: path(folder.appending(path: $0)))) != nil }
-            let place = folder.appending(path: name)
+            let place = folder.appending(path: name, directoryHint: .notDirectory)
             do {
-                if work.copies { try disk.copyItem(at: file, to: place) } else { try disk.moveItem(at: file, to: place) }
-                work.done.append((file, place))
+                work.done.append(try FolderTransfer.perform(from: file, to: place, copy: work.copies))
             } catch {
                 work.trouble = (file.lastPathComponent, error.localizedDescription)
-                // A copy that broke off is no use to anyone. Something else that has just taken the name stays.
-                if work.copies, (error as? CocoaError)?.code != .fileWriteFileExists { try? disk.trashItem(at: place, resultingItemURL: nil) }
             }
         }
         return work
@@ -84,13 +81,26 @@ import UniBarCore
 
     /// Copies go to the Trash. Moved files go back, unless something else has taken their place.
     private static func undo(_ work: Work, _ name: String, _ spot: Anchor) {
-        if work.copies { NSWorkspace.shared.recycle(work.done.map(\.to)); return }
         Task {
-            let left = await back(work.done)
-            if left > 0 { UndoNote.tell("\(left == 1 ? "1 item" : "\(left) items") stayed in \(name)", from: spot) }
+            let (left, recovered) = await back(work.done)
+            guard left > 0 else { return }
+            let message = "Couldn’t undo \(left == 1 ? "1 item" : "\(left) items") in \(name)"
+            if recovered.isEmpty { UndoNote.tell(message, from: spot); return }
+            MenuPresenter.tell(message, "Some items couldn’t go back to their previous locations. They were kept separately.", button: "Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting(recovered)
+            }
         }
     }
-    @concurrent nonisolated static func back(_ done: [(from: URL, to: URL)]) async -> Int {
-        done.count { (try? FileManager.default.moveItem(at: $0.to, to: $0.from)) == nil }
+    @concurrent nonisolated static func back(_ done: [FolderTransfer]) async -> (Int, [URL]) {
+        var left = 0, recovered: [URL] = []
+        for transfer in done {
+            switch transfer.undoResult() {
+            case .restored: continue
+            case .failed: break
+            case .recovered(let location): recovered.append(location)
+            }
+            left += 1
+        }
+        return (left, recovered)
     }
 }

@@ -32,22 +32,6 @@ import UniBarCore
     }
 }
 
-/// Writes the history one after the other and off the main thread.
-final class HistoryFile: Sendable {
-    private let url: URL
-    private let queue = DispatchQueue(label: "app.unibar.history", qos: .utility)
-    init(url: URL) { self.url = url }
-
-    func load() -> WorkHistory { queue.sync { WorkHistory.load(from: url) } }
-    func save(_ history: WorkHistory) { queue.async { [self] in write(history) } }
-    /// For the end of UniBar, which does not wait for anything else.
-    func saveNow(_ history: WorkHistory) { queue.sync { write(history) } }
-
-    private func write(_ history: WorkHistory) {
-        do { try history.save(to: url) } catch { NSLog("UniBar: the history could not be saved: %@", error.localizedDescription) }
-    }
-}
-
 /// What the disk knows about a file. Drives in the network are never asked, because one that does not answer would hold everything up.
 struct FileFacts: Sendable {
     struct Details: Sendable {

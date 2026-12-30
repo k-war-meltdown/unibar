@@ -18,12 +18,26 @@ import UniBarCore
     /// The icon whose window was seen last, and when.
     @ObservationIgnored private var seen: (id: String, at: Date)?
     /// Only the newest watcher of an app works. Older ones end by themselves.
-    @ObservationIgnored private var watcher: [pid_t: Int] = [:]
+    @ObservationIgnored private var watcher: [pid_t: UUID] = [:]
     /// The part of a pill's panel that can be seen, in screen coordinates.
     @ObservationIgnored private var shownPart = NSRect.zero
     /// Windows that UniBar has moved down or copied. They do not hang from the top any more, but still belong to their icon.
     @ObservationIgnored private var placed: Set<CGWindowID> = []
-    @ObservationIgnored var isOn = false { didSet { if isOn { CoverCamera.shared.warmUp() } } }
+    @ObservationIgnored var isOn = false {
+        didSet {
+            if isOn { CoverCamera.shared.warmUp(); return }
+            clickedAt = .distantPast
+            expecting?.cancel()
+            isOpening = false
+            openID = nil
+            watcher.removeAll()
+            rests.values.forEach { $0.cancel() }
+            rests.removeAll()
+            changed.removeAll()
+            placed.removeAll()
+            stopWatchingOutside()
+        }
+    }
     /// The short rests between two looks at an app. A change of its windows ends them at once.
     @ObservationIgnored private var rests: [pid_t: Task<Void, Never>] = [:]
     @ObservationIgnored private var changed: Set<pid_t> = []
@@ -44,6 +58,7 @@ import UniBarCore
     }
 
     func open(_ icon: TrayIcon, _ click: Click, from anchor: Anchor) {
+        guard isOn else { return }
         isOpening = true
         expecting?.cancel()
         expecting = Task { [weak self] in
@@ -68,27 +83,41 @@ import UniBarCore
             if let seen, seen.id == icon.id, seen.at.timeIntervalSinceNow > -0.35 { return }
             seen = (icon.id, .now)
         }
+        let clicked = clickedAt
         Task {
+            guard isOn, clickedAt == clicked else { return }
             if let open = before.first { await close(open, of: icon, click); return }
             if icon.pillOwner != nil, let other = openID, other.hasPrefix("pill:") {       // one of Apple's panels at a time
                 wantsClose = true
                 for _ in 0..<80 where openID == other { try? await Task.sleep(for: .milliseconds(20)) }
             }
-            let watch = icon.pillOwner == nil ? watchWindows(of: icon.pid) : nil          // asked before the click, while the app still has time to answer
-            defer { watch?.stop() }
+            guard isOn, clickedAt == clicked else { return }
+            let number = UUID()
+            watcher[icon.pid] = number
+            let watch = icon.pillOwner == nil ? watchWindows(of: icon.pid, number: number) : nil    // subscribe before the click
             var cover: StillCover?
+            defer {
+                cover?.lift()
+                watch?.stop()
+                if watcher[icon.pid] == number {
+                    watcher[icon.pid] = nil
+                    rests[icon.pid] = nil
+                    changed.remove(icon.pid)
+                    if icon.pillOwner != nil { stopWatchingOutside() }
+                }
+            }
             if !icon.isProtected, let area = coverArea(icon, click) { cover = await CoverCamera.shared.cover(area) }
+            guard watcher[icon.pid] == number else { return }
             mark("cover")
             // Two icons of one app can share a window. It hangs above UniBar now, and counts again as soon as the app takes it to the top.
             let old = Set(windows(of: icon).filter { !(isOther && placed.contains($0.id) && !$0.hangs) }.map(\.id))
             TopBarHider.shared.hide { !self.panels(of: icon).isEmpty }
-            if icon.pillOwner == nil { await Self.press(icon, click) } else { await openPill(icon, ignoring: old) }
+            if icon.pillOwner == nil { await Self.press(icon, click) } else { await openPill(icon, number: number) }
+            guard watcher[icon.pid] == number else { return }
             mark("pressed")
             if click == .right { watchForNothing(icon) }
             if icon.pillOwner != nil { watchOutside(icon) }
             await follow(icon, click, ignoring: old, from: anchor, cover: cover, watch: watch)
-            stopWatchingOutside()
-            cover?.lift()
         }
     }
 
@@ -97,16 +126,18 @@ import UniBarCore
         let clicked = clickedAt
         Task {
             try? await Task.sleep(for: .milliseconds(700))
-            guard clickedAt == clicked, !trace.contains(where: { $0.hasPrefix("open") }) else { nothingOpened = nil; return }
+            guard isOn, clickedAt == clicked else { return }
+            guard !trace.contains(where: { $0.hasPrefix("open") }) else { nothingOpened = nil; return }
             nothingOpened?(icon.id)
         }
     }
 
     /// The app itself tells when one of its windows opens, moves or changes its size, so UniBar never has to wait for its next look.
-    private func watchWindows(of pid: pid_t) -> AXWatch {
+    private func watchWindows(of pid: pid_t, number: UUID) -> AXWatch {
         let watch = AXWatch(pid: pid) { [weak self] _, _ in
-            self?.changed.insert(pid)
-            self?.rests[pid]?.cancel()
+            guard let self, watcher[pid] == number else { return }
+            changed.insert(pid)
+            rests[pid]?.cancel()
         }
         watch.listenToWindows(of: pid)
         return watch
@@ -125,8 +156,9 @@ import UniBarCore
     private func watchOutside(_ icon: TrayIcon) {
         stopWatchingOutside()
         let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
+        let number = watcher[icon.pid]
         let check: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
+            guard let self, watcher[icon.pid] == number else { return }
             let point = NSEvent.mouseLocation, isInCopy = LiveCopy.shared.contains(point)
             let isInPanel = panels(of: icon).contains { LivePicture.flipped($0.frame).contains(point) && $0.frame.height < 700 || shownPart.contains(point) }
             if !isInCopy, !isInPanel { wantsClose = true }
@@ -143,23 +175,24 @@ import UniBarCore
 
     /// Every desktop has its own top bar with its own pills, and a pill opens its panel on its own desktop. The first time UniBar
     /// has to try, and closes a panel that opened elsewhere at once. After that it knows the right bar.
-    private func openPill(_ icon: TrayIcon, ignoring old: Set<CGWindowID>) async {
+    private func openPill(_ icon: TrayIcon, number: UUID) async {
         guard let owner = icon.pillOwner else { return }
         for strip in IconClick.strips(at: icon.frame).prefix(4) {
+            guard watcher[icon.pid] == number else { return }
             guard let pill = await AXClient.shared.pill(of: owner, agent: icon.pid, strip: strip.id) else { continue }
             mark("found")
-            let before = IconClick.pillPanels(icon.pid)
+            let before = await IconClick.pillPanels(icon.pid)
+            guard watcher[icon.pid] == number else { return }
             _ = await AXClient.shared.press(pill)
-            var panel: CGWindowID?
-            for _ in 0..<40 where panel == nil {
-                try? await Task.sleep(for: .milliseconds(10))
-                panel = IconClick.pillPanels(icon.pid).subtracting(before).first { !PrivateCalls.desktops(showing: $0).isEmpty }
-            }
-            guard let panel else { continue }
+            guard let panel = await IconClick.newPanel(icon.pid, besides: before) else { continue }
+            guard watcher[icon.pid] == number else { return }
             if IconClick.learn(strip.id, from: panel) {
                 // If the panel does not show without its bar, the bar comes up too, invisibly.
-                for _ in 0..<12 where !windows(of: icon).contains(where: { $0.id == panel }) { try? await Task.sleep(for: .milliseconds(10)) }
-                if !windows(of: icon).contains(where: { $0.id == panel }) { TopBarReveal.shared.show { !self.panels(of: icon).isEmpty } }
+                for _ in 0..<6 {
+                    guard watcher[icon.pid] == number, !IconClick.isOnScreen(panel) else { return }
+                    try? await Task.sleep(for: .milliseconds(20))
+                }
+                if watcher[icon.pid] == number, !IconClick.isOnScreen(panel) { TopBarReveal.shared.show { !self.panels(of: icon).isEmpty } }
                 return
             }
             _ = await AXClient.shared.press(pill)
@@ -175,10 +208,12 @@ import UniBarCore
     /// A second click closes the window, also when the app itself does not.
     private func close(_ panel: Panel, of icon: TrayIcon, _ click: Click) async {
         if icon.pillOwner != nil { wantsClose = true; return }          // its watcher closes it, exactly once
+        let clicked = clickedAt
         await Self.press(icon, click)
         try? await Task.sleep(for: .milliseconds(300))
-        guard panels(of: icon).contains(where: { $0.id == panel.id }),
-              let node = await AXClient.shared.panel(at: CGPoint(x: panel.frame.midX, y: panel.frame.midY), of: panel.pid) else { return }
+        guard isOn, clickedAt == clicked, panels(of: icon).contains(where: { $0.id == panel.id }),
+              let node = await AXClient.shared.panel(at: CGPoint(x: panel.frame.midX, y: panel.frame.midY), of: panel.pid),
+              isOn, clickedAt == clicked else { return }
         await AXClient.shared.perform(node, kAXCancelAction)
     }
 
@@ -244,20 +279,24 @@ import UniBarCore
         let pid = icon.pid, display = anchor.screen?.frame ?? .zero, main = NSScreen.screens.first?.frame.maxY ?? 0
         var session = Session(icon: icon, name: key(icon, click), anchor: anchor, cover: cover, display: display, ceiling: main - display.maxY + 8,
                               floor: main - anchor.barTop - 8, isKnownFixed: Learned.shared.fixedWindows[icon.id] != nil)
-        let start = Date.now, number = (watcher[pid] ?? 0) + 1, opensWindows = Learned.shared.openPlaces[key(icon, click)] != nil
+        guard let number = watcher[pid] else { return }
+        let start = Date.now, opensWindows = Learned.shared.openPlaces[key(icon, click)] != nil
         var owners: Set<pid_t> = [pid]
-        watcher[pid] = number
         defer {
-            if watcher[pid] == number { owners.forEach { LiveCopy.shared.stop(pid: $0) } }
+            if watcher[pid] == number {
+                owners.forEach { LiveCopy.shared.stop(pid: $0) }
+                if openID == icon.id { openID = nil }
+            }
             placed.subtract(session.known.keys)
-            if openID == icon.id { openID = nil }
         }
         while isOn {
             let age = -start.timeIntervalSinceNow
             // Look often in the first moment, and calmly after that.
-            await rest(pid, age < 0.6 ? 5 : age < 1.5 ? 15 : 100)
+            await rest(pid, age < 0.6 ? 12 : age < 1.5 ? 24 : 100)
             guard watcher[pid] == number else { return }
-            let open = windows(of: icon).filter { !old.contains($0.id) && ($0.hangs || session.known[$0.id] != nil) }
+            let snapshot = await Self.snapshot()
+            guard watcher[pid] == number else { return }
+            let open = windows(of: icon, snapshot: snapshot).filter { !old.contains($0.id) && ($0.hangs || session.known[$0.id] != nil) }
             if session.openedAt == nil, !open.isEmpty { session.openedAt = .now; watch?.listenToWindows(of: pid) }
             if session.uncoverAt.map({ $0 < .now }) ?? !CoverRule.stays(sinceClick: age, sinceOpen: session.sinceOpen, opensWindows: opensWindows) { cover?.lift() }
             if open.isEmpty {
@@ -268,7 +307,10 @@ import UniBarCore
                 // Its picture goes at once. Apple's panel takes almost a second to fold up behind the cover.
                 LiveCopy.shared.fold(pid: open[0].pid)
                 await Self.press(icon, click)
-                for _ in 0..<60 where !panels(of: icon).isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+                for _ in 0..<24 {
+                    guard watcher[pid] == number, open.contains(where: { IconClick.isOnScreen($0.id) }) else { return }
+                    try? await Task.sleep(for: .milliseconds(50))
+                }
                 return
             }
             if openID != icon.id { openID = icon.id; mark("open") }
@@ -276,19 +318,25 @@ import UniBarCore
             owners.formUnion(open.map(\.pid))
             if open.contains(where: \.isPanel) { seen = (icon.id, .now) }
             Set(open.map(\.pid)).forEach { LiveCopy.shared.keep(only: Set(open.map(\.id)), pid: $0) }
-            for panel in open { await handle(panel, &session) }
+            for panel in open {
+                guard watcher[pid] == number else { return }
+                await handle(panel, &session, number: number)
+            }
         }
     }
 
     private func rest(_ pid: pid_t, _ milliseconds: Int) async {
-        if changed.remove(pid) != nil { return }           // something has changed since the last look
-        let rest = Task { _ = try? await Task.sleep(for: .milliseconds(milliseconds)) }
-        rests[pid] = rest
-        await rest.value
-        changed.remove(pid)
+        let floor = ContinuousClock.now + .milliseconds(12)
+        if changed.remove(pid) == nil {
+            let rest = Task { _ = try? await Task.sleep(for: .milliseconds(milliseconds)) }
+            rests[pid] = rest
+            await rest.value
+            changed.remove(pid)
+        }
+        if floor > .now { try? await Task.sleep(until: floor, clock: .continuous) }
     }
 
-    private func handle(_ panel: Panel, _ session: inout Session) async {
+    private func handle(_ panel: Panel, _ session: inout Session, number: UUID) async {
         session.cover?.rise(above: panel.layer)
         let isFirst = session.known.isEmpty || session.known.count == 1 && session.known[panel.id] != nil
         if session.known[panel.id] == nil, isFirst { remember(panel.frame, as: session.name, in: \.openPlaces) }
@@ -298,21 +346,14 @@ import UniBarCore
         if session.icon.pillOwner != nil, !state.isFixed {
             // macOS does not let the panels of its pills be moved, so there is nothing to try.
             let part = await Self.visible(panel, display: LivePicture.flipped(session.display))
-            guard part.height < panel.frame.height - 40 else { return }      // not drawn yet
+            guard watcher[session.icon.pid] == number, part.height < panel.frame.height - 40 else { return }      // not drawn yet
             (state.visible, state.lookedAt) = (part, .now)
             state.isFixed = !session.icon.isProtected
             shownPart = LivePicture.flipped(part)
             if session.icon.isProtected { return }                           // the list of apps that control others: always the real one
         }
         if state.isFixed {
-            if state.lookedAt.timeIntervalSinceNow < (state.visible.size == panel.frame.size ? -3 : -0.4) || !panel.frame.contains(state.visible) {
-                state.visible = await Self.visible(panel, display: LivePicture.flipped(session.display))
-                state.lookedAt = .now
-            }
-            let part = state.visible
-            LiveCopy.shared.show(panel.id, pid: panel.pid, layer: panel.layer, at: .init(window: panel.frame, real: part, place: session.place(part)),
-                                 anchor: session.anchor)
-            if session.uncoverAt == nil, LiveCopy.shared.isReady(panel.id) { session.uncoverAt = .now; mark("shown") }
+            await showCopy(panel, &state, &session, number)
             return
         }
         switch PanelRule.step(frame: panel.frame, place: place, settled: state.settled, opened: state.opened) {
@@ -337,9 +378,21 @@ import UniBarCore
                 state.isFixed = true
             } else if PanelRule.mayMove(panel.frame, display: LivePicture.flipped(session.display), isPressed: NSEvent.pressedMouseButtons != 0,
                                         hasSettled: state.settled != nil) {
-                await Self.move(panel, to: place.origin)
+                await move(panel, to: place.origin, for: session.icon.pid, number: number)
             }
         }
+    }
+
+    private func showCopy(_ panel: Panel, _ state: inout Watched, _ session: inout Session, _ number: UUID) async {
+        if state.lookedAt.timeIntervalSinceNow < (state.visible.size == panel.frame.size ? -3 : -0.4) || !panel.frame.contains(state.visible) {
+            state.visible = await Self.visible(panel, display: LivePicture.flipped(session.display))
+            guard watcher[session.icon.pid] == number else { return }
+            state.lookedAt = .now
+        }
+        let part = state.visible
+        LiveCopy.shared.show(panel.id, pid: panel.pid, layer: panel.layer, at: .init(window: panel.frame, real: part, place: session.place(part)),
+                             anchor: session.anchor)
+        if session.uncoverAt == nil, LiveCopy.shared.isReady(panel.id) { session.uncoverAt = .now; mark("shown") }
     }
 
     /// Leaves out invisible borders and empty parts.
@@ -350,8 +403,9 @@ import UniBarCore
         return CopyPlace.visible(frame: panel.frame, content: content, grid: 220)
     }
 
-    private static func move(_ panel: Panel, to point: CGPoint) async {
-        guard let node = await AXClient.shared.panel(at: CGPoint(x: panel.frame.midX, y: panel.frame.midY), of: panel.pid) else { return }
+    private func move(_ panel: Panel, to point: CGPoint, for pid: pid_t, number: UUID) async {
+        guard let node = await AXClient.shared.panel(at: CGPoint(x: panel.frame.midX, y: panel.frame.midY), of: panel.pid),
+              watcher[pid] == number else { return }
         await AXClient.shared.move(node, to: point)
     }
 
@@ -361,7 +415,7 @@ import UniBarCore
 
     // MARK: The windows of an app
 
-    private struct Panel { var id: CGWindowID; var pid: pid_t; var frame: CGRect; var layer: Int; var hangs: Bool; var isPanel: Bool { layer > 0 } }
+    private struct Panel: Sendable { var id: CGWindowID; var pid: pid_t; var frame: CGRect; var layer: Int; var hangs: Bool; var isPanel: Bool { layer > 0 } }
 
     /// The panel of a pill opens right below it and comes from macOS. A notification that arrives at the same moment does not count.
     private static func canBelong(_ frame: CGRect, _ pid: pid_t, to pill: TrayIcon) -> Bool {
@@ -382,18 +436,29 @@ import UniBarCore
         return owner
     }
 
-    private func windows(of icon: TrayIcon) -> [Panel] {
+    private func windows(of icon: TrayIcon, snapshot: [Panel]? = nil) -> [Panel] {
         let displays = NSScreen.screens.map { LivePicture.flipped($0.frame) }
+        return (snapshot ?? Self.visibleWindows()).compactMap { panel in
+            let pid = panel.pid
+            if icon.pillOwner != nil {
+                guard placed.contains(panel.id) || Self.canBelong(panel.frame, pid, to: icon) else { return nil }
+            } else if pid != icon.pid, panel.layer <= 0 || (parent(of: pid) != icon.pid && parent(of: icon.pid) != pid) { return nil }
+            var result = panel
+            result.hangs = displays.contains { PanelRule.hangs(panel.frame, display: $0) && $0.intersects(panel.frame) }
+            return result
+        }
+    }
+
+    @concurrent nonisolated private static func snapshot() async -> [Panel] { visibleWindows() }
+
+    nonisolated private static func visibleWindows() -> [Panel] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
         return list.compactMap { window in
-            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
-                  // macOS does not say which of its processes draws the panel of a pill, so every new window at the top counts.
-                  pid != getpid(), let layer = window[kCGWindowLayer as String] as? Int, layer >= 0,
-                  icon.pillOwner != nil || pid == icon.pid || layer > 0 && (parent(of: pid) == icon.pid || parent(of: icon.pid) == pid),
+            guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pid != getpid(),
+                  let layer = window[kCGWindowLayer as String] as? Int, layer >= 0,
                   let id = window[kCGWindowNumber as String] as? CGWindowID, let box = window[kCGWindowBounds as String] as? NSDictionary,
-                  let frame = CGRect(dictionaryRepresentation: box), frame.width > 40, frame.height > 20,
-                  icon.pillOwner == nil || placed.contains(id) || Self.canBelong(frame, pid, to: icon) else { return nil }
-            return Panel(id: id, pid: pid, frame: frame, layer: layer, hangs: displays.contains { PanelRule.hangs(frame, display: $0) && $0.intersects(frame) })
+                  let frame = CGRect(dictionaryRepresentation: box), frame.width > 40, frame.height > 20 else { return nil }
+            return Panel(id: id, pid: pid, frame: frame, layer: layer, hangs: false)
         }
     }
 }

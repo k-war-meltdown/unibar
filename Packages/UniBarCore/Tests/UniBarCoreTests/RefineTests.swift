@@ -113,6 +113,26 @@ struct RefineTests {
         #expect(s.size == before.size && s.pinned == before.pinned && s.titles == before.titles && s.trayOrder == before.trayOrder)
     }
 
+    @Test func runningAppPopupsPreserveHoverChoices() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        let file = SettingsFile(url: directory.appending(path: "settings.json"))
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try file.save(UniBarSettings())
+        for choice in HoverShows.allCases {
+            try Data(#"{"hoverShows":"\#(choice.rawValue)"}"#.utf8).write(to: file.url)
+            var settings = try file.loadForEditing()
+            #expect(settings.runningAppHover == choice)
+            settings.runningAppPopups = false
+            try file.save(settings)
+            var saved = try file.loadForEditing()
+            #expect(saved.runningAppHover == .nothing)
+            #expect(saved.hoverShows == choice)
+            #expect(saved.previews)
+            saved.runningAppPopups = true
+            #expect(saved.runningAppHover == choice)
+        }
+    }
+
     // Older settings files.
     @Test func previewsThatWereOffBecomeTheNameOnce() throws {
         let f = SettingsFile(url: FileManager.default.temporaryDirectory.appending(path: "unibar-\(UUID())/settings.json"))

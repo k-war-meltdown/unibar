@@ -48,4 +48,24 @@ struct BarStateMachineTests {
         #expect(machine.handle(.choose(.unified)) == [.saveJournal, .apply(.unified)])
         #expect(machine.guardRunning == false)
     }
+
+    @Test func lostGuardStopsHidingAndCanBeReplaced() {
+        var machine = enhanced()
+        #expect(machine.handle(.guardStopped) == [.stopGuard])
+        #expect(!machine.guardRunning)
+        #expect(machine.handle(.guardStopped) == [])
+        #expect(machine.handle(.settingsMayHaveChanged) == [.startGuard, .verify])
+        #expect(machine.guardRunning)
+    }
+
+    @Test func rollbackPreservesPermissionChangesDuringAnAsyncSave() {
+        var machine = enhanced()
+        _ = machine.handle(.choose(.unified))
+        _ = machine.handle(.permission(false))
+        #expect(machine.handle(.journalFailed(previous: .enhanced)) == [])
+        #expect(machine.mode == .enhanced)
+        #expect(!machine.guardRunning)
+        #expect(machine.handle(.permission(true)) == [.startGuard])
+        #expect(machine.handle(.journalFailed(previous: .native)) == [.stopGuard])
+    }
 }

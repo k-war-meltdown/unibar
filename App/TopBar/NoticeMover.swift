@@ -13,6 +13,10 @@ struct NoticeWindow: Sendable {
 }
 
 extension AXClient {
+    func moveNotice(_ node: AXNode, to place: CGPoint) {
+        if !Task.isCancelled { move(node, to: place) }
+    }
+
     /// nil while the window is not there. `id` is its window number.
     func noticeWindow(_ pid: pid_t, id: CGWindowID) -> NoticeWindow? {
         let windows = (copy(app(pid), kAXWindowsAttribute) as? [AXUIElement] ?? []).map(AXNode.init)
@@ -48,6 +52,8 @@ extension AXClient {
     private var following: Task<Void, Never>?
     private var rest: Task<Void, Never>?
     private var hasNews = false
+    private var needsDiscovery = true
+    private var polling = NoticePolling()
     /// The notifications that have shown already. They show again in Notification Center.
     private var known: Set<String> = []
     /// Set when UniBar itself opens Notification Center, so nothing has to be guessed.
@@ -82,9 +88,18 @@ extension AXClient {
         isOn = false
         if let launches { NSWorkspace.shared.notificationCenter.removeObserver(launches) }
         launches = nil
+        disconnect()
+    }
+
+    private func disconnect() {
         watch?.stop()
         watch = nil
+        pid = nil
+        following?.cancel()
+        following = nil
         rest?.cancel()
+        rest = nil
+        isCenterOpen = false
         moveBack()
     }
 
@@ -97,11 +112,17 @@ extension AXClient {
     }
 
     private func connect() {
-        watch?.stop()
-        watch = nil
+        guard isOn else { return }
+        disconnect()
+        polling = NoticePolling()
+        needsDiscovery = true
         pid = NSRunningApplication.runningApplications(withBundleIdentifier: Self.owner).first?.processIdentifier
         guard let pid else { return }
-        let watch = AXWatch(pid: pid) { [weak self] _, _ in self?.look() }
+        let watch = AXWatch(pid: pid) { [weak self] name, _ in
+            guard self?.pid == pid else { return }
+            if name == kAXWindowCreatedNotification || name == kAXFocusedWindowChangedNotification { self?.needsDiscovery = true }
+            self?.look()
+        }
         watch.listenToWindows(of: pid)
         watch.add([AXNode(element: AXUIElementCreateApplication(pid))], [kAXFocusedWindowChangedNotification, kAXLayoutChangedNotification, kAXCreatedNotification])
         self.watch = watch
@@ -115,6 +136,8 @@ extension AXClient {
         guard isWanted, following == nil else { return }
         following = Task {
             await follow()
+            guard !Task.isCancelled else { return }
+            moveBack()
             following = nil
             isCenterOpen = false
         }
@@ -122,22 +145,32 @@ extension AXClient {
 
     /// Stays with the window until it is gone. Its own changes wake it up, so it can rest for a long time in between.
     private func follow() async {
-        var missing = 0, quietSince = Date.now, display: CGRect?, showedAt = Date.now, widgetsAt: Date?
-        defer { moveBack() }
+        var quietSince = ContinuousClock.now, display: CGRect?, showedAt = Date.now, widgetsAt: Date?
+        var tracked: CGWindowID?
         (trace, cameAt) = ([], .now)
-        while isWanted, let pid {
+        while isWanted, !Task.isCancelled, let pid {
+            // Events may interrupt an idle rest, but never this minimum gap.
+            if let next = polling.nextCheck, next > .now { try? await Task.sleep(until: next, clock: .continuous) }
+            guard !Task.isCancelled, isWanted else { return }
             hasNews = false
-            guard let seen = Self.window(of: pid) else {
-                missing += 1
+            let discover = polling.shouldDiscover(tracking: tracked != nil, requested: needsDiscovery, now: .now)
+            if discover { needsDiscovery = false }
+            let result = await Self.locate(pid, tracking: discover ? nil : tracked)
+            guard !Task.isCancelled, isWanted, self.pid == pid else { return }
+            guard let seen = result else {
+                tracked = nil
                 (display, moved, widgetsAt) = (nil, nil, nil)           // macOS puts it back by itself before it shows it again
-                if missing > 20 { return }
-                await pause(10)
+                isCenterOpen = false
+                if !polling.missed(at: .now), !hasNews { return }
                 continue
             }
-            if missing > 0 || trace.isEmpty { mark("window \(seen.frame.minY)") }
-            missing = 0
+            if tracked != seen.id {
+                (display, widgetsAt, tracked, quietSince) = (nil, nil, seen.id, .now)
+                mark("window \(seen.frame.minY)")
+            }
             if display == nil { (display, showedAt) = (Self.display(of: seen.frame), .now) }
-            if let window = await AXClient.shared.noticeWindow(pid, id: seen.id), isWanted, let display, let room = Self.room(on: display) {
+            if let window = await AXClient.shared.noticeWindow(pid, id: seen.id), !Task.isCancelled, isWanted, self.pid == pid,
+               let display, let room = Self.room(on: display) {
                 // Who has asked for the real top bar can open Notification Center from it, and keeps the bar.
                 let bars = AppState.shared.bars
                 if window.hasOther || opensCenterUntil > .now { widgetsAt = .now }
@@ -151,14 +184,16 @@ extension AXClient {
                 if !waits, let place = NoticeRule.place(window: window.frame, notices: window.notices, hasOther: isCenter,
                                                 home: room.home, ceiling: room.ceiling, floor: room.floor) {
                     moved = (window.node, room.home)
-                    await AXClient.shared.move(window.node, to: place)
-                    if !isWanted { return }
+                    await AXClient.shared.moveNotice(window.node, to: place)
+                    if Task.isCancelled || !isWanted { return }
                     mark("moved to \(Int(place.y))")
                     quietSince = .now
                 }
             }
-            let quiet = -quietSince.timeIntervalSinceNow
-            await pause(quiet < 0.6 ? 8 : quiet < 3 ? 60 : 1000)
+            guard !Task.isCancelled else { return }
+            let quiet = ContinuousClock.now - quietSince
+            polling.found(at: .now, quiet: quiet)
+            if quiet >= .milliseconds(600) { await pause(quiet < .seconds(3) ? 60 : 1000) }
         }
     }
 
@@ -168,16 +203,24 @@ extension AXClient {
     }
 
     private func pause(_ milliseconds: Int) async {
-        if hasNews { try? await Task.sleep(for: .milliseconds(4)); return }
+        if hasNews { return }
         let rest = Task { _ = try? await Task.sleep(for: .milliseconds(milliseconds)) }
         self.rest = rest
         await rest.value
     }
 
+    /// During an animation ask WindowServer only about the window we found. Rediscover immediately if it went away.
+    @concurrent private nonisolated static func locate(_ pid: pid_t, tracking id: CGWindowID?) async -> (id: CGWindowID, frame: CGRect)? {
+        if let id, let seen = window(of: pid, only: id) { return seen }
+        return window(of: pid)
+    }
+
     /// The clear window over a whole display. The widgets on the desktop belong to the same process, but lie below everything.
-    static func window(of pid: pid_t) -> (id: CGWindowID, frame: CGRect)? {
-        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    nonisolated static func window(of pid: pid_t, only target: CGWindowID? = nil) -> (id: CGWindowID, frame: CGRect)? {
+        let options: CGWindowListOption = target == nil ? .optionOnScreenOnly : .optionIncludingWindow
+        let list = CGWindowListCopyWindowInfo(options, target ?? kCGNullWindowID) as? [[String: Any]] ?? []
         for window in list where window[kCGWindowOwnerPID as String] as? pid_t == pid {
+            if target != nil, window[kCGWindowIsOnscreen as String] as? Bool != true { continue }
             guard let layer = window[kCGWindowLayer as String] as? Int, layer > 0, let id = window[kCGWindowNumber as String] as? CGWindowID,
                   let box = window[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: box) else { continue }
             return (id, frame)

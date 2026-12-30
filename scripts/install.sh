@@ -4,14 +4,15 @@
 #   scripts/install.sh --look    the same, with the gallery and the test report (--snapshot)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+scripts/require-swift.sh
 extra=()
 folder=build
 if [ "${1:-}" = "--look" ]; then extra=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=DEBUG"); folder=build/look; fi
 xcodegen generate --quiet
 xcodebuild -project UniBar.xcodeproj -scheme UniBar -configuration Release -derivedDataPath "$folder" -quiet build ${extra[@]+"${extra[@]}"}
-osascript -e 'tell application id "app.unibar.UniBar" to quit' 2>/dev/null || true
-sleep 1
-rm -rf /Applications/UniBar.app
-ditto "$folder/Build/Products/Release/UniBar.app" /Applications/UniBar.app
-pgrep -x UniBar >/dev/null || open -n /Applications/UniBar.app
-echo "UniBar is installed and running."
+app="$folder/Build/Products/Release/UniBar.app"
+codesign --verify --deep --strict "$app"
+stage=$(mktemp -d /Applications/.unibar-install.XXXXXX)
+ditto "$app" "$stage/UniBar.app"
+codesign --verify --deep --strict "$stage/UniBar.app"
+xcrun swift -swift-version 6 scripts/replace.swift "$stage/UniBar.app"

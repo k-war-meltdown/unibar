@@ -3,6 +3,19 @@ import ApplicationServices
 import Observation
 import UniBarCore
 
+/// An app that a desktop shows in the bar.
+struct DesktopApp: Identifiable, Equatable {
+    let id: String
+    let pid: pid_t
+    let name: String
+}
+
+extension WindowStore {
+    var desktopMembershipRows: [Int: DesktopMemberships.Window] {
+        Dictionary(rows.map { (Int($0.id), DesktopMemberships.Window(pid: $0.pid, display: $0.display)) }) { first, _ in first }
+    }
+}
+
 /// The desktops of one display, in Mission Control order. Full-screen apps are desktops of their own.
 struct DisplayDesktops: Equatable {
     struct Space: Equatable { let id: Int; let isFullScreen: Bool }
@@ -307,19 +320,41 @@ extension DesktopStore {
     }
 
     @concurrent nonisolated static func elsewhere(names: [pid_t: (id: String, name: String)], places: [Int: WindowPlace],
-                                                  showing: Set<Int>) async -> [(window: OtherWindow, pid: pid_t)] {
+                                                  showing: Set<Int>) async -> (windows: [(window: OtherWindow, pid: pid_t)], spaces: [Int: [Int]]) {
+        var memberships: [Int: [Int]] = [:]
         let all = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        return all.compactMap { raw in
+        let windows: [(window: OtherWindow, pid: pid_t)] = all.compactMap { raw in
             guard raw[kCGWindowLayer as String] as? Int == 0, (raw[kCGWindowAlpha as String] as? Double ?? 0) > 0,
                   let pid = raw[kCGWindowOwnerPID as String] as? pid_t, let app = names[pid],
                   let id = raw[kCGWindowNumber as String] as? CGWindowID, let bounds = raw[kCGWindowBounds as String] as? [String: Any],
                   (bounds["Width"] as? Double ?? 0) >= 80, (bounds["Height"] as? Double ?? 0) >= 60 else { return nil }
             let spaces = PrivateCalls.desktops(showing: id), isOnScreen = raw[kCGWindowIsOnscreen as String] as? Bool ?? false
+            memberships[Int(id)] = spaces
             guard OtherWindows.isElsewhere(spaces: spaces, showing: showing, isOnScreen: isOnScreen, isAppHidden: false),
                   let place = spaces.compactMap({ places[$0] }).first else { return nil }
             var window = OtherWindow(id: Int(id), title: raw[kCGWindowName as String] as? String ?? "", app: app.name, place: place, file: nil)
             window.appID = app.id
             return (window, pid)
         }
+        return (windows, memberships)
+    }
+}
+
+extension DesktopStore {
+    @concurrent nonisolated static func memberships(of ids: [Int]) async -> [Int: [Int]] {
+        var result: [Int: [Int]] = [:]
+        for id in ids {
+            if Task.isCancelled { break }
+            result[id] = PrivateCalls.desktops(showing: CGWindowID(id))
+        }
+        let empty = result.compactMap { $0.value.isEmpty ? $0.key : nil }
+        if !empty.isEmpty, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(200))
+            for id in empty {
+                if Task.isCancelled { break }
+                result[id] = PrivateCalls.desktops(showing: CGWindowID(id))
+            }
+        }
+        return result
     }
 }

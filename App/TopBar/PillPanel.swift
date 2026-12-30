@@ -40,10 +40,14 @@ import UniBarCore
     private var spaceWatch: NSObjectProtocol?
     private let panel = BarPanel()
     private let surface = PillSurface()
-    private var heard: [AXNode] = []
+    /// Only window announcements between pressing a pill and finding its panel can be useful.
+    private var heard: [AXNode]?
     private var ear: (pid: pid_t, watch: AXWatch)?
     private var held: AXClient.Control?
     private var holding: Task<Void, Never>?
+    private var dragging: Task<Void, Never>?
+    private var releasing: Task<Void, Never>?
+    private var session = UUID()
     private var slidAt = Date.distantPast
     /// Escape closes the panel. The keyboard stays with the user's app, so the key is taken only while the panel shows.
     private lazy var escape = HotKey(id: 21) { [weak self] in self?.hide("Escape") }
@@ -74,6 +78,7 @@ import UniBarCore
         if closedBy.id == icon.id, closedBy.event == now { closedBy.event = -1; return true }
         if shownID == icon.id || wanted?.icon.id == icon.id { hide("its pill was clicked"); return true }
         hide("another pill")
+        listen(icon.pid)
         wanted = (icon, anchor, .now)
         changed(icon.id)
         if worker == nil { worker = Task { await work(); worker = nil } }
@@ -85,6 +90,8 @@ import UniBarCore
 
     func hide(_ why: String) {
         if shownID != nil || wanted != nil { trace.append("closed: " + why) }
+        session = UUID()
+        cancelGesture()
         wanted = nil
         changed(nil)
         guard let id = shownID else { return }
@@ -93,7 +100,6 @@ import UniBarCore
         monitors.forEach(NSEvent.removeMonitor)
         monitors = []
         escape.remove()
-        held = nil
         fade(to: 0)
         foldLater(id)
     }
@@ -101,6 +107,9 @@ import UniBarCore
     /// For the end of UniBar, and before the hidden desktop comes to the front.
     func stop(_ why: String = "UniBar stops") {
         hide(why)
+        ear?.watch.stop()
+        ear = nil
+        heard = nil
         folding.values.forEach { $0.cancel() }
         folding = [:]
         for real in reals.values where IconClick.frame(of: real.id) != nil { Task { _ = await AXClient.shared.press(real.pill) } }
@@ -112,9 +121,10 @@ import UniBarCore
     private func work() async {
         while let next = wanted {
             trace = []
-            let real = await open(next.icon)
+            let request = session
+            let real = await open(next.icon, request: request)
+            guard session == request else { continue }
             mark("ready", next.at)
-            guard wanted?.at == next.at else { if let real { foldLater(real.icon.id) }; continue }     // the user has clicked on
             wanted = nil
             guard let real else {
                 NSLog("UniBar: %@ did not open: %@", next.icon.id, trace.joined(separator: ", "))
@@ -141,7 +151,7 @@ import UniBarCore
     }
 
     /// Apple's panel of this pill: the one that is still open, or a new one.
-    private func open(_ icon: TrayIcon) async -> Real? {
+    private func open(_ icon: TrayIcon, request: UUID) async -> Real? {
         if let task = folding.removeValue(forKey: icon.id) { task.cancel() }
         if let known = reals[icon.id] {
             if IconClick.frame(of: known.id) != nil, !IconClick.isShowing(known.id) { trace.append("still open"); return known }
@@ -149,31 +159,41 @@ import UniBarCore
         }
         guard let owner = icon.pillOwner else { return nil }
         for _ in 0..<3 {
+            guard session == request else { return nil }
             guard let strip = IconClick.hiddenStrip(icon.pid), let pill = await AXClient.shared.pill(of: owner, agent: icon.pid, strip: strip) else {
                 trace.append("no pill")
                 return nil
             }
-            let before = IconClick.pillPanels(icon.pid)
+            guard session == request else { return nil }
+            let before = await IconClick.pillPanels(icon.pid)
+            guard session == request else { return nil }
             heard = []
+            defer { heard = nil }
             _ = await AXClient.shared.press(pill)
-            guard let id = await newPanel(icon.pid, besides: before), let frame = IconClick.frame(of: id) else {
+            guard let id = await IconClick.newPanel(icon.pid, besides: before), let frame = IconClick.frame(of: id) else {
+                guard session == request else { return nil }
                 // The press has folded up a panel that was open already. Once that is gone, the next press opens a new one.
                 trace.append("was open")
-                await gone(before)
+                await gone(before, request: request)
                 continue
             }
-            if IconClick.learn(strip, from: id) {             // it opened on the desktop in use: now UniBar knows the right bar
+            if session != request || IconClick.learn(strip, from: id) {             // it opened on the desktop in use: now UniBar knows the right bar
                 trace.append("other desktop")
                 _ = await AXClient.shared.press(pill)
                 continue
             }
             var node: AXNode?
-            for _ in 0..<15 where node == nil {
-                node = await AXClient.shared.window(id, heard)
+            for _ in 0..<15 where node == nil && session == request {
+                if let heard, !heard.isEmpty { node = await AXClient.shared.window(id, heard) }
                 if node == nil { try? await Task.sleep(for: .milliseconds(10)) }
             }
-            if node == nil { trace.append("no buttons") }
             try? await Task.sleep(for: .milliseconds(30))         // until something is drawn, so the first picture is not empty
+            guard session == request else {
+                if IconClick.frame(of: id) != nil { _ = await AXClient.shared.press(pill) }
+                return nil
+            }
+            if node == nil { trace.append("no buttons") }
+            if let node { ear?.watch.add([node], [kAXUIElementDestroyedNotification]) }
             let real = Real(icon: icon, pill: pill, id: id, frame: frame, node: node)
             reals[icon.id] = real
             return real
@@ -181,16 +201,11 @@ import UniBarCore
         return nil
     }
 
-    private func newPanel(_ agent: pid_t, besides old: Set<CGWindowID>) async -> CGWindowID? {
-        for _ in 0..<60 {
-            try? await Task.sleep(for: .milliseconds(6))
-            if let id = IconClick.pillPanels(agent).subtracting(old).first(where: { !PrivateCalls.desktops(showing: $0).isEmpty }) { return id }
+    private func gone(_ panels: Set<CGWindowID>, request: UUID) async {
+        for _ in 0..<24 {
+            guard session == request, panels.contains(where: { IconClick.frame(of: $0) != nil }) else { return }
+            try? await Task.sleep(for: .milliseconds(50))
         }
-        return nil
-    }
-
-    private func gone(_ panels: Set<CGWindowID>) async {
-        for _ in 0..<60 where panels.contains(where: { IconClick.frame(of: $0) != nil }) { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     private func foldLater(_ id: String) {
@@ -207,29 +222,50 @@ import UniBarCore
     /// macOS announces every new window of its menu bar process, also those on other desktops. Called as soon as there is a pill.
     func listen(_ pid: pid_t) {
         guard ear?.pid != pid else { return }
-        ear?.watch.stop()
-        let watch = AXWatch(pid: pid) { [weak self] _, node in self?.heard.append(node) }
+        if ear != nil { stop("menu bar restarted") }
+        let watch = AXWatch(pid: pid) { [weak self] name, node in
+            guard let self, ear?.pid == pid else { return }
+            if name == kAXUIElementDestroyedNotification {
+                if let id = shownID, let real = reals[id], real.node == node { checkForClose(real) }
+            } else if let count = heard?.count {
+                if count >= 64 { heard?.removeFirst() }
+                heard?.append(node)
+            }
+        }
         ear = (pid, watch)
-        Task { watch.add([await AXClient.shared.app(pid)], [kAXWindowCreatedNotification]) }
+        watch.add([AXNode(element: AXUIElementCreateApplication(pid))], [kAXWindowCreatedNotification])
     }
 
     private func mark(_ step: String, _ start: Date) { trace.append("\(step) \(Int(-start.timeIntervalSinceNow * 1000)) ms") }
 
     // MARK: The picture
 
+    /// Apple closes some panels itself, for example after "Settings".
+    @discardableResult private func checkForClose(_ real: Real) -> Bool {
+        guard IconClick.frame(of: real.id) == nil else { return false }
+        hide("Apple closed it")
+        reals[real.icon.id] = nil
+        return true
+    }
+
     private func follow(_ id: String, _ start: Date) {
         loop?.cancel()
         nextAt = .now
+        isPoked = false
         loop = Task { [weak self] in
             var count = 0, empty = 0
             while !Task.isCancelled {
-                guard let self, shownID == id, let window = reals[id]?.id else { return }
-                if IconClick.frame(of: window) == nil { hide("Apple closed it"); reals[id] = nil; return }        // Apple has closed it, for example after "Settings"
-                guard nextAt <= .now else { try? await Task.sleep(for: .milliseconds(25)); continue }
+                guard let self, shownID == id, let real = reals[id], !checkForClose(real) else { return }
+                // If the panel sends no close event, check between pictures. A click schedules a picture 180 ms ahead.
+                let wait = nextAt.timeIntervalSinceNow
+                if wait > 0 {
+                    try? await Task.sleep(for: .seconds(min(wait, isPoked ? 0.025 : 0.15)))
+                    continue
+                }
                 let isUrgent = count < 2 || isPoked
                 isPoked = false
                 nextAt = .now.addingTimeInterval(count == 0 ? 0.35 : 1)
-                let image = await WindowCamera.picture(of: window, sharp: true, urgent: isUrgent)
+                let image = await WindowCamera.picture(of: real.id, sharp: true, urgent: isUrgent)
                 guard !Task.isCancelled, shownID == id else { return }
                 if let image, let content = WindowPreview.content(of: image), draw(image, content, id, blends: count > 0) {
                     if count == 0 { mark("shown", start); fade(to: 1) }
@@ -299,46 +335,64 @@ import UniBarCore
 
     // MARK: Clicks
 
+    private func cancelGesture() {
+        holding?.cancel()
+        dragging?.cancel()
+        releasing?.cancel()
+        holding = nil
+        dragging = nil
+        releasing = nil
+        held = nil
+        slidAt = .distantPast
+    }
+
     /// `point` is measured from the top left of the picture. A button acts when the mouse is let go on it, the timeline at once.
     private func click(_ point: CGPoint, _ phase: PillSurface.Phase) {
         guard let id = shownID, let real = reals[id], let node = real.node else { return }
         let spot = CGPoint(x: real.part.minX + point.x, y: real.part.minY + point.y)
         switch phase {
         case .down:
-            held = nil
+            cancelGesture()
             holding = Task {
+                guard !Task.isCancelled else { return }
                 let controls = await AXClient.shared.controls(in: node)
-                guard let i = PanelHit.index(at: spot, in: controls.map(\.frame)) else { return }
+                guard !Task.isCancelled, let i = PanelHit.index(at: spot, in: controls.map(\.frame)) else { return }
                 held = controls[i]
                 if controls[i].isSlider { await slide(controls[i], to: spot.x) }
             }
         case .drag:
             guard let held, held.isSlider, slidAt.timeIntervalSinceNow < -0.08 else { return }
-            Task { await slide(held, to: spot.x) }
+            dragging?.cancel()
+            dragging = Task { await slide(held, to: spot.x) }
         case .up:
-            Task {
-                await holding?.value
-                guard let held else { return }
+            guard let holding, releasing == nil else { return }
+            dragging?.cancel()
+            releasing = Task {
+                await holding.value
+                guard !Task.isCancelled, let held else { return }
                 self.held = nil
                 if held.isSlider { await slide(held, to: spot.x) } else if held.frame.insetBy(dx: -8, dy: -8).contains(spot) {
-                    _ = await AXClient.shared.press(held.node)
+                    await AXClient.shared.pressControl(held.node)
+                    if !Task.isCancelled { poke() }
                 }
-                poke()
             }
         }
     }
 
     private func slide(_ slider: AXClient.Control, to x: CGFloat) async {
+        guard !Task.isCancelled else { return }
         slidAt = .now
         await AXClient.shared.slide(slider, to: x)
-        poke()
+        if !Task.isCancelled { poke() }
     }
 
     /// A click anywhere else closes it.
     private func watch() {
+        let request = session
         let downs: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown]
-        if let m = NSEvent.addGlobalMonitorForEvents(matching: downs,
-                                                        handler: { [weak self] _ in Task { @MainActor in self?.hide("a click in another app") } }) { monitors.append(m) }
+        if let m = NSEvent.addGlobalMonitorForEvents(matching: downs, handler: { [weak self] _ in
+            Task { @MainActor in if self?.session == request { self?.hide("a click in another app") } }
+        }) { monitors.append(m) }
         if let m = NSEvent.addLocalMonitorForEvents(matching: downs, handler: { [weak self] event in
             if let self, event.window !== panel {
                 closedBy = (shownID ?? "", event.eventNumber)
@@ -417,6 +471,7 @@ extension AXClient {
         var found: [Control] = []
         func walk(_ node: AXNode, _ depth: Int) {
             for child in children(node) {
+                guard !Task.isCancelled else { return }
                 let role = text(child, kAXRoleAttribute)
                 if role == kAXButtonRole || role == kAXSliderRole, let place = frame(child) {
                     found.append(Control(node: child, name: text(child, kAXDescriptionAttribute) ?? "", frame: place, isSlider: role == kAXSliderRole))
@@ -427,8 +482,14 @@ extension AXClient {
         return found
     }
 
+    func pressControl(_ node: AXNode) {
+        if !Task.isCancelled { _ = press(node) }
+    }
+
     func slide(_ slider: Control, to x: CGFloat) {
+        guard !Task.isCancelled else { return }
         let low = copy(slider.node, kAXMinValueAttribute) as? Double ?? 0, high = copy(slider.node, kAXMaxValueAttribute) as? Double ?? 1
+        guard !Task.isCancelled else { return }
         AXUIElementSetAttributeValue(slider.node.element, kAXValueAttribute as CFString, PanelHit.value(at: x, in: slider.frame, from: low, to: high) as CFNumber)
     }
 }

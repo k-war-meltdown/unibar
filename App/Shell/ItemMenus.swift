@@ -117,7 +117,6 @@ extension QuickChoice {
 
 /// Says what has just gone from the bar, and brings it back for five seconds.
 @MainActor enum UndoNote {
-    private static let id = "undo"
     static func show(_ text: String, from anchor: Anchor, undo: @escaping @MainActor () -> Void) { present(text, from: anchor, undo) }
     /// Something that cannot be taken back, or did not happen.
     static func tell(_ text: String, from anchor: Anchor) { present(text, from: anchor, nil) }
@@ -125,6 +124,7 @@ extension QuickChoice {
     private static func present(_ text: String, from anchor: Anchor, _ undo: (@MainActor () -> Void)?) {
         // The place stays where it is now, also when the item itself is gone.
         let spot = FixedAnchor(frame: anchor.frame, like: anchor)
+        let id = "undo-\(UUID())"
         PopoverCenter.shared.show(id, from: spot) {
             HStack(spacing: 8) {
                 Text(text).lineLimit(1).truncationMode(.middle)

@@ -43,6 +43,7 @@ import UniBarCore
 @MainActor final class HoverPreviews {
     static let shared = HoverPreviews()
     private var opening: Task<Void, Never>?
+    private weak var openingAnchor: Anchor?
     private var closing: Task<Void, Never>?
     private var shownID: String?
 
@@ -52,44 +53,71 @@ import UniBarCore
     }
 
     func enter(_ id: String, _ anchor: Anchor, after delay: Double, content: @escaping @MainActor () -> AnyView) {
-        cancel()
+        cancelOpening()
         guard mayOpen else { return }
         let wait = isShown ? 0.05 : delay
-        opening = Task { [weak self] in
+        openingAnchor = anchor
+        opening = Task { [weak self, weak anchor] in
             try? await Task.sleep(for: .seconds(wait))
-            guard !Task.isCancelled, let self, mayOpen, anchor.touchFrame.contains(NSEvent.mouseLocation) else { return }
-            shownID = PopoverCenter.hover + id
-            PopoverCenter.shared.show(PopoverCenter.hover + id, from: anchor) { content() }
+            guard !Task.isCancelled, let self else { return }
+            openingAnchor = nil
+            opening = nil
+            guard mayOpen, let anchor, anchor.screen != nil, anchor.touchFrame.contains(NSEvent.mouseLocation) else { return }
+            let target = PopoverCenter.hover + id
+            PopoverCenter.shared.show(target, from: anchor) { content() }
+            guard PopoverCenter.shared.openID == target else { return }
+            shownID = target
+            watch(anchor)
         }
     }
 
-    func leave(_ anchor: Anchor) {
-        cancel()
-        guard isShown else { return }
-        closing = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(250))
-            while !Task.isCancelled, let self, isShown {
-                let pointer = NSEvent.mouseLocation
-                if !PopoverCenter.shared.frame.insetBy(dx: -8, dy: -12).contains(pointer) && !anchor.touchFrame.contains(pointer) {
+    /// Keep watching the current preview until its replacement really opens. A removed
+    /// button may never receive mouseExited, and a delayed enter may be cancelled.
+    private func watch(_ anchor: Anchor) {
+        closing?.cancel()
+        closing = Task { [weak self, weak anchor] in
+            var outside = false
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !Task.isCancelled, let self, isShown else { return }
+                guard let anchor, anchor.screen != nil else {
                     PopoverCenter.shared.close()
                     return
                 }
-                try? await Task.sleep(for: .milliseconds(200))
+                let pointer = NSEvent.mouseLocation
+                let near = PopoverCenter.shared.frame.insetBy(dx: -8, dy: -12).contains(pointer)
+                    || anchor.touchFrame.contains(pointer)
+                // Allow one full interval to cross the gap between the button and its panel.
+                if outside && !near {
+                    PopoverCenter.shared.close()
+                    return
+                }
+                outside = !near
             }
         }
     }
 
-    /// The pointer is on something that has no windows to show.
-    func close() {
-        cancel()
-        if isShown { PopoverCenter.shared.close() }
+    func leave(_ anchor: Anchor) {
+        if openingAnchor === anchor { cancelOpening() }
     }
 
-    /// Called for every click, so nothing opens after it.
-    func cancel() {
+    private func cancelOpening() {
         opening?.cancel()
-        closing?.cancel()
+        opening = nil
+        openingAnchor = nil
     }
+
+    /// The pointer is on something that has no windows to show.
+    func close() {
+        cancelOpening()
+        closing?.cancel()
+        closing = nil
+        if isShown { PopoverCenter.shared.close() }
+        shownID = nil
+    }
+
+    /// A click supersedes both the pending hover and any preview already on screen.
+    func cancel() { close() }
 }
 
 /// A window as a picture with its title. The icon is shown only where windows of several apps stand together.
@@ -208,8 +236,8 @@ struct PreviewView: View {
     @AppStorage("askedForScreenRecording") private var hasAsked = false
     @State private var isAllowed = PreviewCache.isAllowed
     @State private var listMode = false
-    @State private var showingWindows = false
-    @State private var showingList = false
+    /// Keep a manual choice when a background tab scan changes the available previews.
+    @State private var prefersTabs: Bool?
 
     var body: some View {
         let list = app.windows.windows.filter { window in owner.map { window.pid == $0 } ?? ids.contains(window.id) }
@@ -219,11 +247,12 @@ struct PreviewView: View {
         let showsCards = isAllowed && (isHover || app.settings.value.previews)
         // Keep the original panel width while windows open or close under the pointer.
         let width = min(Self.cardsWidth(ids.count), available - 2 * Metrics.popoverPadding - 16)
-        let gallery = showsCards && tabCount > 1 && list.allSatisfy { app.windows.browserTabs.offersPictures($0) }
-        let showingTabs = gallery ? !showingWindows : showingList
+        let gallery = BrowserTabs.showGallery(count: tabCount, hover: isHover,
+                                              hasPictures: showsCards && list.allSatisfy { app.windows.browserTabs.offersPictures($0) })
+        let showingTabs = tabs != nil && (prefersTabs ?? gallery)
         let columns = min(4, max(1, Int((available - 48) / 176)), max(1, tabCount))
         let windowWidth = showsCards ? (tabs == nil && pickers.isEmpty ? width : max(width, Metrics.normal)) : Metrics.normal
-        let pageWidth = gallery ? CGFloat(columns * 176 - 4) : windowWidth
+        let pageWidth = gallery ? max(windowWidth, CGFloat(columns * 176 - 4)) : windowWidth
         PopoverPage(title: title, width: pageWidth) {
             if showingTabs, let tabs {
                 if gallery {
@@ -237,9 +266,9 @@ struct PreviewView: View {
             }
         } end: {
             if let tabs {
-                if gallery && showingTabs { Text(BrowserTabs.label(tabs)).font(.callout.monospacedDigit()).foregroundStyle(.secondary) }
+                if showingTabs { Text(BrowserTabs.label(tabs)).font(.callout.monospacedDigit()).foregroundStyle(.secondary) }
                 Button {
-                    if gallery { showingWindows.toggle() } else { showingList.toggle() }
+                    prefersTabs = !showingTabs
                 } label: {
                     Label(showingTabs ? "Windows" : BrowserTabs.label(tabs), systemImage: showingTabs ? "macwindow" : "square.on.square")
                         .font(.callout.monospacedDigit()).fixedSize()
@@ -265,7 +294,7 @@ struct PreviewView: View {
             }
         }
         .onChange(of: showingTabs) { PopoverKeys.shared.pageChanged() }
-        .onChange(of: tabs) { if tabs == nil { showingList = false; showingWindows = false } }
+        .onChange(of: tabs) { if tabs == nil { prefersTabs = nil } }
         .onChange(of: listMode) { PopoverKeys.shared.pageChanged() }
         .onChange(of: list.isEmpty) { _, isEmpty in if isEmpty { PopoverCenter.shared.close() } }
     }
@@ -409,7 +438,8 @@ private struct TabGallery: View {
         VStack(spacing: 4) {
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(172), spacing: 4), count: columns), spacing: 4) {
                 ForEach(visible) { entry in
-                    TabPictureCard(node: entry.id, number: entry.number) {
+                    TabPictureCard(node: entry.id, number: entry.number, window: entry.window,
+                                   hasThumbnail: app.windows.browserTabs.offersPictures(entry.window)) {
                         PopoverCenter.shared.close()
                         app.windows.selectTab(entry.id, in: entry.window)
                     }
@@ -433,6 +463,8 @@ private struct TabGallery: View {
 private struct TabPictureCard: View {
     let node: AXNode
     let number: Int
+    let window: WindowInfo
+    let hasThumbnail: Bool
     let select: () -> Void
     @State private var title: String?
     @State private var picture: CGImage?
@@ -446,11 +478,16 @@ private struct TabPictureCard: View {
                     if let picture {
                         Image(decorative: picture, scale: 2).resizable().scaledToFit()
                     } else {
-                        Image(systemName: "macwindow").font(.title2).foregroundStyle(.secondary)
+                        VStack(spacing: 6) {
+                            IconView(window.appIcon, size: 28)
+                            Text(title ?? "Tab \(number)").font(.callout.weight(.medium)).lineLimit(2)
+                                .multilineTextAlignment(.center).padding(.horizontal, 8)
+                        }
                     }
                 }
                 .frame(width: 160, height: 100).clipShape(.rect(cornerRadius: 6))
-                Text(title ?? "Tab \(number)").font(.callout).lineLimit(1).truncationMode(.middle).frame(width: 160, height: 18)
+                Text(picture == nil ? "Tab \(number)" : title ?? "Tab \(number)")
+                    .font(.callout).lineLimit(1).truncationMode(.middle).frame(width: 160, height: 18)
             }
             .padding(6).contentShape(.rect)
         }
@@ -458,7 +495,16 @@ private struct TabPictureCard: View {
         .modifier(KeyTarget(isHovered: hovered, action: select))
         .onHover { hovered = $0 }
         .task(id: node) {
-            defer { picture = nil }
+            picture = nil
+            if !hasThumbnail {
+                title = await TabReader.shared.title(node)
+                // Never activate background tabs to take their pictures.
+                guard !Task.isCancelled, PreviewCache.isAllowed, await TabReader.shared.selected(node),
+                      let image = await WindowPreview.image(of: window, width: 320),
+                      !Task.isCancelled, await TabReader.shared.selected(node) else { return }
+                picture = image
+                return
+            }
             while !Task.isCancelled {
                 title = await TabReader.shared.title(node)
                 let next = await TabPictures.shared.read(node)

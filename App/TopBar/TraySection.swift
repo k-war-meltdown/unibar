@@ -144,10 +144,6 @@ struct TrayMoreView: View {
                     .onChange(of: current) { if let current { reader.scrollTo(current) } }
                 }
             }
-            if app.canShowMenuBar {
-                PopoverLine()
-                PopoverRow("Show macOS Menu Bar", symbol: "menubar.rectangle") { app.showMenuBar() }
-            }
         } end: {
             Text(matches.count, format: .number).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
         }

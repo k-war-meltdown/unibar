@@ -6,6 +6,10 @@ struct BarPage: View {
     @Bindable var settings: SettingsStore
 
     var body: some View {
+        Section("Bar setup") {
+            SetupPicker(settings: settings)
+        }
+        .settingsTopic(.layout)
         Section {
             HStack(spacing: 10) { ForEach(ReadyStyle.allCases, id: \.self) { ready($0) } }.padding(.vertical, 4)
             Picker("Size", selection: $settings.value.size) {
@@ -149,5 +153,67 @@ struct BarPage: View {
         value.sideMargin = standard.sideMargin
         value.bottomMargin = standard.bottomMargin
         value.look = standard.look
+    }
+}
+
+/// The guide and Settings share a preview. Browsing never changes the live bar.
+struct SetupPicker: View {
+    let settings: SettingsStore
+    @State private var choice = BarSetup.standard
+
+    private var detail: String {
+        switch choice {
+        case .standard: "Medium glass bar with app names. Keeps your auto-hide setting."
+        case .compact: "Small glass bar with one icon per app. Keeps your auto-hide setting."
+        case .expanded: "Large bar with window titles. Follows macOS appearance. Reveal it at the bottom edge."
+        }
+    }
+
+    var body: some View {
+        var sample = settings.value
+        choice.apply(to: &sample)
+        let active = choice.matches(settings.value)
+        return VStack(alignment: .leading, spacing: 10) {
+            Picker("Preview", selection: $choice) {
+                ForEach(BarSetup.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            preview(sample)
+            Text(detail).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Text("Changes appearance, layout and hover. Keeps your pins and Dock settings.")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Button(active ? "Applied" : "Apply \(choice.rawValue)") { choice.apply(to: &settings.value) }
+                    .disabled(active)
+            }
+        }
+        .onAppear {
+            var layout = settings.value
+            layout.look = .automatic
+            choice = BarSetup.allCases.first { $0.matches(layout) } ?? .standard
+        }
+    }
+
+    private func preview(_ sample: UniBarSettings) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "square.grid.2x2.fill")
+            Text("File").fontWeight(.medium)
+            Spacer()
+            Image(systemName: "folder.fill")
+            if sample.showsNames { Text(sample.titles == .window ? "Documents" : "Finder") }
+            Image(systemName: "safari.fill")
+            Spacer()
+            Image(systemName: "wifi")
+            Image(systemName: "speaker.wave.2.fill")
+            Text("9:41").monospacedDigit()
+        }
+        .font(.callout).padding(.horizontal, 12)
+        .frame(height: BarStyle.height(sample.size))
+        .background { BarBackdrop(settings: sample, corner: 0) }
+        .frame(height: 56, alignment: .bottom)
+        .background(LinearGradient(colors: [.secondary.opacity(0.2), .blue.opacity(0.24)], startPoint: .topLeading, endPoint: .bottomTrailing))
+        .clipShape(RoundedRectangle(cornerRadius: Metrics.rowCorner, style: .continuous))
+        .accessibilityHidden(true)
     }
 }

@@ -87,9 +87,13 @@ import UniBarCore
         guard let panel, let told, told.id == openID, told.size.height > 0, told.size.width > 0, let screen = panel.screen else { return }
         let room = centerY == nil ? screen.frame.maxY - frame.minY - 32 : screen.frame.height - 64
         let height = min(told.size.height, max(1, room))
-        let width = centerY == nil ? frame.width : min(told.size.width, screen.frame.width - 80)
+        // Browser tabs can arrive after the hover panel has measured its first window.
+        let hover = told.id.hasPrefix(Self.hover)
+        let width = hover ? min(told.size.width, screen.frame.width - 16)
+            : centerY == nil ? frame.width : min(told.size.width, screen.frame.width - 80)
         guard abs(height - frame.height) > 0.5 || abs(width - frame.width) > 0.5 else { return }
         frame.origin.x = frame.midX - width / 2
+        if hover { frame.origin.x = min(max(frame.origin.x, screen.frame.minX + 8), screen.frame.maxX - width - 8) }
         frame.size.width = width
         frame.size.height = height
         if let centerY { frame.origin.y = centerY - height / 2 }

@@ -46,7 +46,7 @@ struct LauncherGroup: Identifiable {
     }
     /// The user wants today's list of apps instead of the recent work.
     var showsApps = false { didSet { if showsApps != oldValue { update(keeps: false) } } }
-    private(set) var groups: [LauncherGroup] = []
+    private(set) var groups: [LauncherGroup] = [] { didSet { items = groups.flatMap(\.items) } }
     private(set) var state = ContinueState.learning
     private(set) var selected: String?
     private(set) var isSearching = false
@@ -69,7 +69,7 @@ struct LauncherGroup: Identifiable {
     @ObservationIgnored private var hasChosen = false
     /// The text that the shown results belong to.
     @ObservationIgnored private var shownText = ""
-    @ObservationIgnored private var pointer = NSEvent.mouseLocation
+    let hover = LauncherHover()
     @ObservationIgnored private var announcing: Task<Void, Never>?
     @ObservationIgnored private var announced = ""
     /// Only a break that the user has seen here is over.
@@ -87,15 +87,13 @@ struct LauncherGroup: Identifiable {
         update(keeps: false)
     }
 
-    var items: [LauncherItem] { groups.flatMap(\.items) }
+    private(set) var items: [LauncherItem] = []
     var text: String { query.trimmingCharacters(in: .whitespaces) }
     /// The page with recent work, and not a search or the list of apps.
     var isPage: Bool { text.isEmpty && !showsApps && state == .ready }
-    var pinnedApps: [CatalogApp] {
-        let all = app.catalog.all(with: app.apps.entries)
-        return app.settings.value.launcherPinned.compactMap { id in all.first { $0.id == id } }
-    }
-    var selectedFile: ContinueRow? { shownText == text ? items.first { $0.id == selected }.flatMap(file) : nil }
+    private(set) var pinnedApps: [CatalogApp] = []
+    var resultsAreCurrent: Bool { shownText == text }
+    var selectedFile: ContinueRow? { resultsAreCurrent ? items.first { $0.id == selected }.flatMap(file) : nil }
     /// A window that shows a file can do everything a file can.
     func file(_ item: LauncherItem) -> ContinueRow? {
         switch item {
@@ -105,8 +103,6 @@ struct LauncherGroup: Identifiable {
         default: nil
         }
     }
-
-    // MARK: Open and close
 
     func appear() async {
         async let new: Void = app.arrivals.opened()
@@ -143,7 +139,11 @@ struct LauncherGroup: Identifiable {
                                  room: Self.room - since.items.count)
         state = .of(isOn: app.settings.value.showContinue, isPermitted: app.permitted, files: page.pinned.count + page.closed.count + page.new.count,
                     windows: page.open.count + since.items.count)
-        if state == .ready && !showsApps {
+        let pins = app.settings.value.launcherPinned, recent = state == .ready && !showsApps
+        let all = recent && pins.isEmpty ? [] : app.catalog.all(with: app.apps.entries)
+        let pinned = pins.compactMap { id in all.first { $0.id == id } }
+        if pinnedApps != pinned { pinnedApps = pinned }
+        if recent {
             hasShownBreak = hasShownBreak || app.news.away.isFresh(at: .now)
             show([LauncherGroup(title: "Since You Left", items: since.items),
                   LauncherGroup(title: "Continue", items: page.open.map(LauncherItem.window)),
@@ -153,7 +153,7 @@ struct LauncherGroup: Identifiable {
                   }),
                   LauncherGroup(title: "Just Arrived", items: page.new.map(LauncherItem.file))], keeps: keeps)
         } else {
-            let pinned = pinnedApps, ids = Set(pinned.map(\.id)), all = app.catalog.all(with: app.apps.entries)
+            let ids = Set(pinned.map(\.id))
             show([LauncherGroup(title: "Pinned", items: pinned.map(LauncherItem.app)),
                   LauncherGroup(title: "All Apps", items: all.filter { !ids.contains($0.id) }.map(LauncherItem.app))], keeps: keeps)
         }
@@ -173,7 +173,7 @@ struct LauncherGroup: Identifiable {
         groups = new.filter { !$0.items.isEmpty }
         let now = items.map(\.id)
         selected = RowSelection.shown(selected, hasChosen: keeps, was: before, now: now)
-        pointer = NSEvent.mouseLocation         // rows that move under a resting pointer do not count as pointing
+        hover.hold()         // rows that move under a resting pointer do not count as pointing
     }
 
     private func queryChanged() {
@@ -193,9 +193,9 @@ struct LauncherGroup: Identifiable {
     var commandCount: Int { index.commands.count + otherIndex.commands.count + (index.isReading ? 0 : 1) + (otherIndex.isReading ? 0 : 1) }
 
     /// The apps that a line can name. The front app's commands are found without its name.
-    private var lineApps: [LineApp] {
+    private func lineApps(_ catalog: [CatalogApp]) -> [LineApp] {
         let open = Set(app.apps.running.map { AppStore.id($0) })
-        return app.catalog.all(with: app.apps.entries).map { LineApp(id: $0.id, name: $0.name, isOpen: open.contains($0.id)) }
+        return catalog.map { LineApp(id: $0.id, name: $0.name, isOpen: open.contains($0.id)) }
     }
 
     /// "safari new window": reads the menus of that app once, while the user goes on typing.
@@ -217,19 +217,23 @@ struct LauncherGroup: Identifiable {
         search?.cancel()
         isSearching = true
         let text = text, commands = index.commands, history = app.work.history, context = app.work.context(front: app.apps.frontID), scope = scope
-        let windows = app.work.all, arrivals = app.arrivals.files, known = lineApps
-        let steps = app.snapper.isOn ? QuickLine.steps(text, apps: known) : [], switches = toggles(text), named = QuickLine.command(text, apps: known)
+        let windows = app.work.all, arrivals = app.arrivals.files
+        let catalog = scope.includes(.apps) || scope.includes(.commands) ? app.catalog.all(with: app.apps.entries) : []
+        let known = scope.includes(.commands) ? lineApps(catalog) : []
+        let planApps = app.snapper.isOn ? known : [], switches = toggles(text), named = QuickLine.command(text, apps: known)
         let others = scope.includes(.commands) ? readOther(named) : []
-        let apps = scope.includes(.apps) ? app.catalog.matches(text, in: app.catalog.all(with: app.apps.entries), limit: scope.limit(for: .apps)) : []
+        let counts = app.settings.value.launchCounts
         search = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            async let ranked = AppCatalog.matches(text, in: catalog, counts: counts, limit: scope.limit(for: .apps))
             async let ofApp = CommandIndex.matches(others, named?.words ?? "", limit: scope.limit(for: .commands))
-            let found = await Self.find((text, scope), commands, history, context, windows, arrivals), direct = await ofApp
+            let found = await Self.find((text, scope, planApps), commands, history, context, windows, arrivals), direct = await ofApp, apps = await ranked
             guard !Task.isCancelled, let self else { return }
             var all: [SearchGroup: (group: LauncherGroup, best: Int)] = [:]
             func add(_ id: SearchGroup, _ title: String, _ items: [LauncherItem], _ best: Int?) {
                 if let best, !items.isEmpty { all[id] = (LauncherGroup(title: title, items: items), best) }
             }
-            add(.steps, "Windows", steps.isEmpty ? [] : [.plan(steps)], 0)
+            add(.steps, "Windows", found.steps.isEmpty ? [] : [.plan(found.steps)], 0)
             add(.switches, "Switches", switches.map(LauncherItem.toggle), switches.contains(where: \.isWhole) ? 0 : 2)
             if let named { add(.commands, "Commands", direct.map { .appCommand($0.0, named.app) }, direct.first?.1) }
             add(.apps, "Apps", apps.map(LauncherItem.app), apps.first.flatMap { SearchRank.score($0.name, for: text) })
@@ -244,15 +248,16 @@ struct LauncherGroup: Identifiable {
     }
 
     private struct Found: Sendable {
+        var steps: [LineStep]
         var files: [ContinueRow]
         var windows: [(OtherWindow, Int)]
         var closed: [(ClosedWindow, Int)]
         var commands: [(FoundCommand, Int)]
     }
 
-    @concurrent private nonisolated static func find(_ query: (String, LauncherScope), _ commands: [FoundCommand], _ history: WorkHistory,
+    @concurrent private nonisolated static func find(_ query: (String, LauncherScope, [LineApp]), _ commands: [FoundCommand], _ history: WorkHistory,
                                                      _ context: ContinueContext, _ windows: [OtherWindow], _ arrivals: [ArrivedFile]) async -> Found {
-        let (text, scope) = query
+        let (text, scope, planApps) = query
         let rows = scope.includes(.windows) ? OtherWindows.rows(windows, recent: [], shownFiles: [], limit: windows.count, groupUntitled: scope == .all) : []
         let titled = rows.compactMap { window -> (OtherWindow, Int)? in
             [window.title, window.app].compactMap { SearchRank.score($0, for: text) }.min().map { (window, $0) }
@@ -261,30 +266,26 @@ struct LauncherGroup: Identifiable {
         let closed = history.windows.filter { scope.includes(.closed) && !open.contains($0.id) }.sorted { $0.last > $1.last }
             .compactMap { window in SearchRank.score(window.title, for: text).map { (window, $0) } }
         let limit = scope.limit(for: .files), known = limit > 0 ? ContinueRank.matches(text, in: history, context, limit: limit) : []
-        return Found(files: limit > 0 ? Arrivals.matches(text, arrivals, known, context, limit: limit) : [],
+        return Found(steps: planApps.isEmpty || Task.isCancelled ? [] : QuickLine.steps(text, apps: planApps),
+                     files: limit > 0 ? Arrivals.matches(text, arrivals, known, context, limit: limit) : [],
                      windows: Array(titled.enumerated().sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }
                         .map(\.element).prefix(scope.limit(for: .windows))),
                      closed: Array(closed.enumerated().sorted { ($0.element.1, $0.offset) < ($1.element.1, $1.offset) }.map(\.element).prefix(scope.limit(for: .closed))),
                      commands: CommandIndex.best(commands, for: text, limit: scope.limit(for: .commands)))
     }
 
-    // MARK: Selecting
-
-    /// False when the pointer only rests there while the list moves.
     func point(at id: String) -> Bool {
-        let now = NSEvent.mouseLocation
-        guard now != pointer else { return false }
-        pointer = now
+        guard items.contains(where: { $0.id == id }) else { return false }
+        hasChosen = resultsAreCurrent
         guard selected != id else { return false }
         selected = id
-        hasChosen = shownText == text
         return true
     }
 
     func move(_ step: Int) {
         selected = RowSelection.move(selected, by: step, in: items.map(\.id))
         hasChosen = shownText == text
-        pointer = NSEvent.mouseLocation
+        hover.hold()
         announcing?.cancel()
         guard NSWorkspace.shared.isVoiceOverEnabled, let item = items.first(where: { $0.id == selected }) else { return }
         AccessibilityNotification.Announcement(spoken(item)).post()
@@ -306,7 +307,8 @@ struct LauncherGroup: Identifiable {
 
     /// Name, reason and place in the list.
     func spoken(_ item: LauncherItem) -> String {
-        let place = items.firstIndex { $0.id == item.id }.map { ", \($0 + 1) of \(items.count)" } ?? ""
+        let id = item.id
+        let place = items.firstIndex { $0.id == id }.map { ", \($0 + 1) of \(items.count)" } ?? ""
         return switch item {
         case .file(let row): "\(row.name), \(row.isPinned ? "pinned, " : "")\(ContinueText.reason(row))\(place)"
         case .window(let window): "\(ContinueText.spoken(window))\(place)"

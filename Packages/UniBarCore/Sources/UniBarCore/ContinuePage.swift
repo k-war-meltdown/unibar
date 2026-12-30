@@ -107,6 +107,12 @@ public enum ContinueState: Equatable, Sendable {
 
 /// The selected row is remembered by its name and not by its number, so a list that changes does not move the selection.
 public enum RowSelection {
+    /// Allow a little hand movement while waiting on a file, but ignore travel toward the footer.
+    public static func settled(from start: CGPoint, to end: CGPoint) -> Bool {
+        let dx = end.x - start.x, dy = end.y - start.y
+        return dx * dx + dy * dy <= 16
+    }
+
     public static func move(_ id: String?, by step: Int, in rows: [String]) -> String? {
         guard let id, let i = rows.firstIndex(of: id) else { return rows.first }
         return rows[min(max(i + step, 0), rows.count - 1)]

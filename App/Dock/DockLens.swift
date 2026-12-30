@@ -55,6 +55,8 @@ struct LensRow: Equatable {
     @ObservationIgnored private var lastTick = 0.0
     @ObservationIgnored private var leaving = 0
     @ObservationIgnored private var guarding: Task<Void, Never>?
+    @ObservationIgnored private var labelIndex: Int?
+    @ObservationIgnored private var namingBar: String?
     @ObservationIgnored private var naming: Task<Void, Never>?
     /// The try-out moves the lens without the real pointer.
     @ObservationIgnored var isHeld = false
@@ -94,7 +96,7 @@ struct LensRow: Equatable {
         guard row.isMagnified, spot >= growthStart(row) else {
             if active == bar, isInside { isInside = false; wake() }       // from a closed app to an open one
             label(row, at: spot, amount: 0)
-            watchName(on: bar)
+            if row.showsLabels { watchName(on: bar) } else { naming?.cancel() }
             return
         }
         naming?.cancel()
@@ -231,13 +233,16 @@ struct LensRow: Equatable {
 
     /// The same for a name that shows without the lens.
     private func watchName(on bar: String) {
+        guard namingBar != bar || naming?.isCancelled != false else { return }
         naming?.cancel()
+        namingBar = bar
         naming = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self else { return }
                 if isHeld || BarLock.shared.menuOpen { continue }
                 guard let window = rows[bar].flatMap(first)?.view?.window, window.frame.contains(NSEvent.mouseLocation) else {
+                    namingBar = nil
                     HoverLabel.shared.hide(labelOwner)
                     return
                 }
@@ -386,13 +391,36 @@ struct LensRow: Equatable {
     private let labelOwner = "dock-row"
 
     private func label(_ row: LensRow, at spot: Double, amount: Double) {
-        guard row.showsLabels, let item = row.items.first(where: { item in
-            guard let frame = anchor(item)?.frame else { return false }
-            return spot >= Double(frame.minX) && spot < Double(frame.maxX)
-        }), let anchor = anchor(item) else { HoverLabel.shared.hide(labelOwner); return }
-        let rest = anchor.frame, range = Double(rest.minX)...Double(rest.maxX), icon = row.metrics.appIcon
+        guard row.showsLabels else { HoverLabel.shared.hide(labelOwner); return }
+        // Check the previous slot first, but always read its current frame as the row can move.
+        func hit(_ index: Int) -> (Anchor, NSRect)? {
+            guard let anchor = anchor(row.items[index]) else { return nil }
+            let frame = anchor.frame
+            return spot >= frame.minX && spot < frame.maxX ? (anchor, frame) : nil
+        }
+        let previous = labelIndex
+        if let previous, row.items.indices.contains(previous), let (anchor, frame) = hit(previous) {
+            showLabel(row.items[previous], row, anchor, frame, amount)
+            return
+        }
+        for index in row.items.indices where index != previous {
+            guard let (anchor, frame) = hit(index) else { continue }
+            labelIndex = index
+            showLabel(row.items[index], row, anchor, frame, amount)
+            return
+        }
+        labelIndex = nil
+        HoverLabel.shared.hide(labelOwner)
+    }
+
+    private func showLabel(_ item: LensItem, _ row: LensRow, _ anchor: Anchor, _ rest: NSRect, _ amount: Double) {
+        guard row.isMagnified else {
+            HoverLabel.shared.show(item.label, for: labelOwner, at: NSPoint(x: rest.midX, y: anchor.barTop + HoverLabel.gap))
+            return
+        }
+        let range = Double(rest.minX)...Double(rest.maxX), icon = row.metrics.appIcon
         let place = row.lens.place(of: range, pointer: pointer, amount: amount), size = CGFloat(row.lens.scale(of: range, pointer: pointer, amount: amount))
-        let top = row.isMagnified ? max(anchor.barTop, rest.midY - icon / 2 + icon * size) : anchor.barTop
+        let top = max(anchor.barTop, rest.midY - icon / 2 + icon * size)
         let middle = amount > 0 ? CGFloat(place.lowerBound + place.upperBound) / 2 : rest.midX
         HoverLabel.shared.show(item.label, for: labelOwner, at: NSPoint(x: middle, y: top + HoverLabel.gap))
     }

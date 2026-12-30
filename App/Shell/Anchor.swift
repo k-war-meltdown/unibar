@@ -201,6 +201,22 @@ final class CatcherView: NSView {
         }
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // A removed item cannot receive the mouse-up that normally unlocks auto-hide.
+        guard window == nil, isDragging else { return }
+        leaving?.cancel()
+        start = nil
+        isDragging = false
+        isAway = false
+        removes = false
+        let cancel = actions.dragged
+        Task { @MainActor in
+            BarLock.shared.dragging = false
+            cancel?(ItemDrag(phase: .cancelled, distance: 0))
+        }
+    }
+
     override func mouseUp(with event: NSEvent) {
         setPressed(false)
         guard let start else { return }

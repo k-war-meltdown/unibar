@@ -3,6 +3,16 @@ import Testing
 @testable import UniBarCore
 
 struct ContinuePageTests {
+    @Test func crossingRowsDoesNotCountAsRestingOnAFile() {
+        let start = CGPoint(x: 80, y: 120)
+        #expect(RowSelection.settled(from: start, to: start))
+        #expect(RowSelection.settled(from: start, to: CGPoint(x: 82, y: 118)))
+        #expect(RowSelection.settled(from: start, to: CGPoint(x: 80, y: 116)))
+        #expect(!RowSelection.settled(from: start, to: CGPoint(x: 83, y: 117)))
+        #expect(!RowSelection.settled(from: start, to: CGPoint(x: 80, y: 110)))
+        #expect(!RowSelection.settled(from: start, to: CGPoint(x: 110, y: 119)))
+    }
+
     @Test func focusedSearchExpandsOnlyTheRequestedGroups() {
         for group: SearchGroup in [.apps, .files, .windows, .closed, .commands] {
             for scope in LauncherScope.allCases where scope != .all {

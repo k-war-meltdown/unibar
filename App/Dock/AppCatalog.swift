@@ -52,11 +52,8 @@ struct CatalogApp: Identifiable, Equatable, Sendable {
 /// Every installed app, for the launcher.
 @MainActor @Observable final class AppCatalog {
     private(set) var apps: [CatalogApp] = []
-    @ObservationIgnored private let settings: SettingsStore
     @ObservationIgnored private var watches: [FolderWatch] = []
     @ObservationIgnored private var scanning: Task<Void, Never>?
-
-    init(settings: SettingsStore) { self.settings = settings }
 
     nonisolated private static let folders = [
         URL(filePath: "/Applications"), URL(filePath: "/Applications/Utilities"),
@@ -121,10 +118,12 @@ struct CatalogApp: Identifiable, Equatable, Sendable {
     }
 
     /// The best match first. Equal matches are ordered by how often the user opened them from UniBar.
-    func matches(_ query: String, in list: [CatalogApp], limit: Int) -> [CatalogApp] {
-        let counts = settings.value.launchCounts
-        let scored = list.enumerated().compactMap { order, app in
-            SearchRank.score(app.name, for: query).map { (app: app, score: $0, count: counts[app.id] ?? 0, order: order) }
+    @concurrent nonisolated static func matches(_ query: String, in list: [CatalogApp], counts: [String: Int], limit: Int) async -> [CatalogApp] {
+        guard limit > 0, !Task.isCancelled else { return [] }
+        var scored: [(app: CatalogApp, score: Int, count: Int, order: Int)] = []
+        for (order, app) in list.enumerated() {
+            if Task.isCancelled { return [] }
+            if let score = SearchRank.score(app.name, for: query) { scored.append((app, score, counts[app.id] ?? 0, order)) }
         }
         return scored.sorted { ($0.score, -$0.count, $0.order) < ($1.score, -$1.count, $1.order) }.prefix(limit).map(\.app)
     }

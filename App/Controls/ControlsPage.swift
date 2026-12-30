@@ -68,7 +68,6 @@ struct ControlsPage: View {
             PopoverLine()
             PopoverRow("This Mac", symbol: "cpu", detail: app.load.processorText, opens: true) { page = .load }
             PopoverRow("Display Settings…", symbol: "display") { SettingsPage.displays.open() }
-            if app.canShowMenuBar { PopoverRow("Show macOS Menu Bar", symbol: "menubar.rectangle") { app.showMenuBar() } }
         }
         .onAppear { MacSwitch.shared.refresh(); app.load.show(in: popover) }
     }

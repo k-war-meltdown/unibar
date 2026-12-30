@@ -56,7 +56,7 @@ import UniBarCore
         tray = TrayScanner(settings: settings)
         focus = FocusStore(settings: settings)
         apps = AppStore(settings: settings)
-        catalog = AppCatalog(settings: settings)
+        catalog = AppCatalog()
         let windows = WindowStore(settings: settings)
         self.windows = windows
         news = NewsStore(windows: windows)
@@ -142,9 +142,6 @@ import UniBarCore
     /// For drawings, which run without the permission.
     func pretendPermitted() { permitted = true }
     #endif
-
-    /// macOS shows its menu bar all the time, so there is nothing to bring back.
-    var canShowMenuBar: Bool { bars.machine.mode == .enhanced || UserDefaults.standard.bool(forKey: "_HIHideMenuBar") }
 
     /// Lets the pointer reach the top edge for 15 seconds, so the user can use macOS's own menu bar.
     func showMenuBar() {

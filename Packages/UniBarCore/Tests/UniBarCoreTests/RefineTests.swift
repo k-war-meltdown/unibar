@@ -5,6 +5,90 @@ import Testing
 
 /// Menus, icons, disks and other everyday rules.
 struct RefineTests {
+    @Test func setupsPreservePersonalAndSystemChoices() {
+        var s = UniBarSettings()
+        s.mode = .enhanced
+        s.pinned = ["example"]
+        s.continuePinned = ["example.txt"]
+        s.trayHidden = ["example"]
+        s.hoverShows = .nothing
+        for setup in BarSetup.allCases {
+            setup.apply(to: &s)
+            #expect(s.mode == .enhanced && !s.arrivalsAllowed && !s.welcomeDone)
+            #expect(s.pinned == ["example"] && s.continuePinned == ["example.txt"] && s.trayHidden == ["example"])
+            let applied = s
+            setup.apply(to: &s)
+            #expect(applied == s)
+        }
+        BarSetup.expanded.apply(to: &s)
+        #expect(s.look == .automatic && s.size == .large && s.touchesEdges && ReadyStyle.solid.matches(s))
+        #expect(s.hoverEffect == .lift && s.autoHide && s.titles == .window && s.showLoad && !s.singleControls)
+        BarSetup.standard.apply(to: &s)
+        var expected = settingsWithPins()
+        expected.autoHide = true
+        expected.autoHideHideDelay = 0.29
+        #expect(s == expected)
+    }
+
+    @Test func smallerSetupsKeepAutoHideAndItsTiming() {
+        for setup in [BarSetup.standard, .compact] {
+            var s = UniBarSettings()
+            s.autoHide = true
+            s.autoHideShowDelay = 0.13
+            s.autoHideHideDelay = 0.64
+            s.autoHideDuration = 0.31
+            setup.apply(to: &s)
+            #expect(s.autoHide && s.autoHideShowDelay == 0.13 && s.autoHideHideDelay == 0.64 && s.autoHideDuration == 0.31)
+        }
+    }
+
+    @Test func everyNewSetupSuggestsKeepHiddenOnlyWhenReady() {
+        for setup in BarSetup.allCases {
+            var s = UniBarSettings()
+            setup.apply(to: &s)
+            #expect(s.mode == .native)
+            #expect(BarSetup.suggestedMode(welcomeDone: s.welcomeDone, current: s.mode, rescueReady: true) == .enhanced)
+            #expect(BarSetup.suggestedMode(welcomeDone: false, current: s.mode, rescueReady: false) == .native)
+            #expect(BarSetup.suggestedMode(welcomeDone: true, current: s.mode, rescueReady: true) == .native)
+            #expect(BarSetup.suggestedMode(welcomeDone: false, current: .unified, rescueReady: true) == .unified)
+        }
+    }
+
+    @Test func expandedFollowsSystemAppearanceFromEitherOverride() {
+        for look in [BarLook.light, .dark] {
+            var s = UniBarSettings()
+            BarSetup.expanded.apply(to: &s)
+            let automatic = s
+            s.look = look
+            #expect(!BarSetup.expanded.matches(s))
+            BarSetup.expanded.apply(to: &s)
+            #expect(s == automatic && s.look == .automatic)
+        }
+    }
+
+    @Test func setupRecognitionUsesDisplayedSliderPrecision() {
+        var s = UniBarSettings()
+        BarSetup.expanded.apply(to: &s)
+        s.hoverStrength = 0.39
+        s.hoverDelay = 0.2997
+        s.autoHideHideDelay = 0.291
+        #expect(BarSetup.allCases.filter { $0.matches(s) } == [.expanded])
+        s.autoHideHideDelay = 0.30
+        #expect(!BarSetup.expanded.matches(s))
+        s.autoHideHideDelay = 0.29
+        s.autoHide = false
+        #expect(!BarSetup.expanded.matches(s))
+    }
+
+    private func settingsWithPins() -> UniBarSettings {
+        var value = UniBarSettings()
+        value.mode = .enhanced
+        value.pinned = ["example"]
+        value.continuePinned = ["example.txt"]
+        value.trayHidden = ["example"]
+        return value
+    }
+
     // Quick choices.
     @Test func everythingShowsWindowsThenAppsHidesRecentAppsAndFoldsPinnedOnes() {
         var s = UniBarSettings()

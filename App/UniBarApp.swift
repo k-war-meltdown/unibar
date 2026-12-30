@@ -42,10 +42,19 @@ import UniBarCore
         return false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        app.stop()
+        Task {
+            await app.bars.finish(shuttingDown: isShuttingDown)
+            await app.work.flushHistory()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         app.settings.saveNow()
         app.stop()
-        if !isShuttingDown { app.bars.send(.quit) }
     }
 
     private func defineShortcuts() {

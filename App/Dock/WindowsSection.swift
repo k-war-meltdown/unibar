@@ -233,6 +233,9 @@ struct WindowsSection: View {
             if s.showTrash { TrashButton(app: app, prefix: prefix, isGhost: isGhost, effect: effect) }
         }
         .animation(.bar, value: shown.map(\.id))
+        .onChange(of: s.runningAppHover) { _, mode in
+            if mode != .previews { HoverPreviews.shared.close() }
+        }
         .onChange(of: app.windows.activeID) { _, id in
             if s.previews, let window = app.windows.windows.first(where: { $0.id == id }), window.display == display { PreviewCache.shared.remember(window) }
         }
@@ -322,7 +325,8 @@ struct AppButton: View {
 
     static func lensItem(_ button: WindowButton, _ app: AppState, _ prefix: String, level: Int) -> LensItem {
         let face = face(button, app, level: level, inLens: true)
-        return LensItem(id: prefix + button.id, label: title(button), look: face.look, isActive: isActive(button, app), showsDot: showsDot(button, app, level: level),
+        let label = button.entry.pid != nil && app.settings.value.runningAppHover == .nothing ? nil : title(button)
+        return LensItem(id: prefix + button.id, label: label, look: face.look, isActive: isActive(button, app), showsDot: showsDot(button, app, level: level),
                         isLaunching: app.apps.launching.contains(button.entry.id), grows: button.entry.pid == nil, face: AnyView(face))
     }
 
@@ -360,7 +364,7 @@ struct AppButton: View {
             secondary: { WindowButtons.secondary(button, app, prefix: prefix, from: $0) },
             hover: { inside, anchor in
                 isHovered = inside
-                guard app.settings.value.hoverShows == .previews, !windowIDs.isEmpty else {
+                guard app.settings.value.runningAppHover == .previews, !windowIDs.isEmpty else {
                     if inside { HoverPreviews.shared.close() }
                     return
                 }

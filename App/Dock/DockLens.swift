@@ -6,7 +6,7 @@ import UniBarCore
 /// One icon of the row, as the lens needs it. `look` changes whenever the picture has to be drawn again.
 struct LensItem: Equatable {
     let id: String
-    let label: String
+    let label: String?
     let look: String
     var isActive = false
     var showsDot = false
@@ -83,6 +83,11 @@ struct LensRow: Equatable {
     // MARK: What the bar tells
 
     func update(_ row: LensRow?, on bar: String) {
+        // A setting can change while the pointer is stationary and a name is pending.
+        if namingBar == bar, let index = labelIndex, let row, row.items.indices.contains(index),
+           !row.showsLabels || row.items[index].label == nil {
+            HoverLabel.shared.hide(labelOwner)
+        }
         rows[bar] = row
         guard active == bar else { prepareLater(bar); return }
         if row?.isMagnified != true { finish() } else { wake() }
@@ -414,14 +419,15 @@ struct LensRow: Equatable {
     }
 
     private func showLabel(_ item: LensItem, _ row: LensRow, _ anchor: Anchor, _ rest: NSRect, _ amount: Double) {
+        guard let label = item.label else { HoverLabel.shared.hide(labelOwner); return }
         guard row.isMagnified else {
-            HoverLabel.shared.show(item.label, for: labelOwner, at: NSPoint(x: rest.midX, y: anchor.barTop + HoverLabel.gap))
+            HoverLabel.shared.show(label, for: labelOwner, at: NSPoint(x: rest.midX, y: anchor.barTop + HoverLabel.gap))
             return
         }
         let range = Double(rest.minX)...Double(rest.maxX), icon = row.metrics.appIcon
         let place = row.lens.place(of: range, pointer: pointer, amount: amount), size = CGFloat(row.lens.scale(of: range, pointer: pointer, amount: amount))
         let top = max(anchor.barTop, rest.midY - icon / 2 + icon * size)
         let middle = amount > 0 ? CGFloat(place.lowerBound + place.upperBound) / 2 : rest.midX
-        HoverLabel.shared.show(item.label, for: labelOwner, at: NSPoint(x: middle, y: top + HoverLabel.gap))
+        HoverLabel.shared.show(label, for: labelOwner, at: NSPoint(x: middle, y: top + HoverLabel.gap))
     }
 }

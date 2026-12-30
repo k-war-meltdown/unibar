@@ -14,6 +14,36 @@ struct DesktopMembershipTests {
         return row
     }
 
+    @Test func movedAndReusedWindowNumbersInvalidateOldLookups() {
+        let start = [7: DesktopMemberships.Window(pid: 8, display: 11)]
+        var cache = DesktopMemberships(windows: start, spaces: [7: [1]])
+        let same = cache.reconcile(start)
+        #expect(same.isEmpty)
+        let moved = [7: DesktopMemberships.Window(pid: 8, display: 12)]
+        let missing = cache.reconcile(moved)
+        #expect(missing == [7])
+        cache.record([7: [1]], for: start)
+        #expect(cache.spaces.isEmpty)
+        cache.record([7: [3]], for: moved)
+        #expect(cache.spaces == [7: [3]])
+        let reused = cache.reconcile([7: .init(pid: 9, display: 12)])
+        #expect(reused == [7])
+    }
+
+    @Test func emptyMembershipsAreRetriedOnTheNextRefresh() {
+        let here = [7: DesktopMemberships.Window(pid: 8, display: 11)]
+        var cache = DesktopMemberships(windows: here, spaces: [7: []])
+        let first = cache.reconcile(here)
+        #expect(first == [7])
+        cache.record([7: []], for: here)
+        let next = cache.reconcile(here)
+        #expect(next == [7])
+        cache.record([7: [1]], for: here)
+        let done = cache.reconcile(here)
+        #expect(done.isEmpty)
+        #expect(cache.spaces == [7: [1]])
+    }
+
     @Test func cachedAndInvisibleHelpersLeaveDesktopTwoEmpty() {
         let rows = OtherWindows.byDesktop([window(7, here: true), window(8)],
                                           memberships: [7: [1], 8: [1, 2], 9: [2]],

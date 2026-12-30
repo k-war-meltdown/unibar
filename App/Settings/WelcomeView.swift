@@ -13,6 +13,7 @@ struct WelcomeView: View {
         VStack(alignment: .leading, spacing: 16) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let warning = app.settings.warning { Label(warning, systemImage: "exclamationmark.triangle") }
                     switch page {
                     case 0: intro
                     case 1: setup
@@ -99,7 +100,7 @@ struct WelcomeView: View {
         HideChoice(app: app, state: state, selection: Binding(get: { proposedMode }, set: { selectedMode = $0 }))
         if !state.rescueReady { RescueStatus(state: state) }
         MenuBarHint(mode: proposedMode, state: state)
-        LabeledContent("Emergency shortcut", value: KeyComboText.text(app.settings.value.shortcuts[ShortcutCenter.emergencyID] ?? ShortcutCenter.emergencyStandard))
+        LabeledContent("Emergency shortcut", value: ShortcutCenter.shared.emergencyStatus)
             .foregroundStyle(.secondary)
     }
 }

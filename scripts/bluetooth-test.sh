@@ -3,6 +3,7 @@
 # The test is added to the end of the real file, so it can reach the private class.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+scripts/require-swift.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat App/Controls/BluetoothStore.swift - > "$work/main.swift" <<'SWIFT'

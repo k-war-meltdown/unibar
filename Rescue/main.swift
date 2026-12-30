@@ -24,13 +24,16 @@ if let unknown = arguments.first {
     private var observation: NSKeyValueObservation?
     private var pending: Task<Void, Never>?
     private var emergencyKey: HotKey?
-    private var registered: KeyCombo?
+    private var shortcut: EmergencyShortcut?
 
     func start() {
-        registerKey()
-        DistributedNotificationCenter.default().addObserver(forName: Notification.Name("app.unibar.settings"), object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.registerKey() }
+        for name in ["app.unibar.settings", AppIdentity.emergencyKeys + ".request"] {
+            DistributedNotificationCenter.default().addObserver(forName: Notification.Name(name), object: nil, queue: .main) { [weak self] note in
+                let request = note.userInfo?["request"] as? String
+                MainActor.assumeIsolated { self?.registerKey(request: request) }
+            }
         }
+        registerKey()
         check(wait: 60)      // at login UniBar may need a moment to open
         observation = NSWorkspace.shared.observe(\.runningApplications) { [weak self] _, _ in
             Task { @MainActor in self?.check(wait: 5) }
@@ -38,23 +41,22 @@ if let unknown = arguments.first {
     }
 
     /// The user can choose another shortcut in Settings. If macOS refuses it, the standard one is used.
-    private func registerKey() {
+    private func registerKey(request: String? = nil) {
         let standard = KeyCombo(keyCode: kVK_ANSI_B, modifiers: controlKey | optionKey | cmdKey)
-        let combo = SettingsFile.standard.load().shortcuts["emergency"] ?? standard
-        defer { tell() }
-        if combo == registered { return }
+        let settings = try? SettingsFile.standard.read()
+        let combo = settings.map { $0.shortcuts["emergency"] ?? standard } ?? shortcut?.requested ?? standard
         let key = emergencyKey ?? HotKey(id: 1) { [weak self] in self?.emergency() }
         emergencyKey = key
-        if key.register(keyCode: combo.keyCode, modifiers: combo.modifiers) { registered = combo; return }
-        NSLog("UniBarRescue: the chosen shortcut is taken")
-        registered = key.register(keyCode: standard.keyCode, modifiers: standard.modifiers) ? standard : nil
-    }
-
-    /// UniBar shows these keys, so nobody learns some that do not work.
-    private func tell() {
-        guard let registered else { return }
+        let result = EmergencyShortcut(requested: combo, standard: standard, previous: shortcut?.active) {
+            key.register(keyCode: $0.keyCode, modifiers: $0.modifiers)
+        }
+        if result != shortcut, result.active == nil { NSLog("UniBarRescue: no emergency shortcut is available") }
+        shortcut = result
+        var message = result.message
+        message["request"] = request
+        message["pid"] = String(ProcessInfo.processInfo.processIdentifier)
         DistributedNotificationCenter.default().postNotificationName(Notification.Name(AppIdentity.emergencyKeys), object: nil,
-            userInfo: ["keyCode": "\(registered.keyCode)", "modifiers": "\(registered.modifiers)"], deliverImmediately: true)
+                                                                      userInfo: message, deliverImmediately: true)
     }
 
     private var copies: [NSRunningApplication] {
@@ -71,15 +73,34 @@ if let unknown = arguments.first {
                 try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled, let self else { return }
                 pending = nil
-                if !isRunning { NSLog("UniBarRescue: %@", Restorer.restoreNow()) }
+                if !isRunning {
+                    await restoreIfStopped()
+                }
             }
         }
     }
 
+    private func restoreIfStopped() async {
+        let result = await Task.detached {
+            Restorer.restoreNow {
+                NSRunningApplication.runningApplications(withBundleIdentifier: AppIdentity.app).allSatisfy(\.isTerminated)
+            }
+        }.value
+        NSLog("UniBarRescue: %@", result)
+    }
+
     private func emergency() {
-        for app in copies { app.forceTerminate() }
-        NSLog("UniBarRescue: %@", Restorer.restoreNow())
-        NSSound.beep()
+        let targets = copies
+        for app in targets { app.forceTerminate() }
+        Task {
+            // forceTerminate() returns before the process has necessarily stopped writing.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            while targets.contains(where: { !$0.isTerminated }) && ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            await restoreIfStopped()
+            NSSound.beep()
+        }
     }
 }
 

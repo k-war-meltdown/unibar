@@ -466,8 +466,8 @@ struct LauncherGroup: Identifiable {
 
     /// Takes one closed window from the list.
     func forget(_ window: ClosedWindow) {
-        hidden = ("“\(window.title)” is gone from the list", { [weak self, work = app.work] in work.bringBack(window); self?.update(keeps: true) })
-        app.work.forget(window)
+        guard let undo = app.work.forget(window) else { update(keeps: true); return }
+        hidden = ("“\(window.title)” is gone from the list", { [weak self] in undo(); self?.update(keeps: true) })
         update(keeps: true)
     }
 

@@ -2,6 +2,7 @@
 # Live test: opens a small app that ignores "hide the menu bar", as some games do, and looks whether macOS's menu bar shows.
 # UniBar has to run in the mode "Keep hidden". The test app takes the front for about six seconds. Do not touch the Mac meanwhile.
 set -euo pipefail
+"$(dirname "$0")/require-swift.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 app="$work/BarTest.app/Contents"
@@ -63,8 +64,8 @@ if out < 20 { print("NOT TESTED: the test app did not stay in front."); exit(2) 
 print(seen == 0 ? "PASSED" : "FAILED")
 exit(seen == 0 ? 0 : 1)
 S
-swiftc "$work/app.swift" -o "$app/MacOS/BarTest"
-swiftc "$work/look.swift" -o "$work/look"
+swiftc -swift-version 6 "$work/app.swift" -o "$app/MacOS/BarTest"
+swiftc -swift-version 6 "$work/look.swift" -o "$work/look"
 open -n "$work/BarTest.app" --args -_HIHideMenuBar NO
 # macOS gives an app that a script opens only half the front, so the test app is called once more, by way of Finder.
 (sleep 1.2; open -b com.apple.finder; sleep 0.4; open "$work/BarTest.app") &

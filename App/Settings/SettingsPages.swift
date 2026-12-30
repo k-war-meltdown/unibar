@@ -76,7 +76,7 @@ enum SettingsTopic: CaseIterable {
                 + "trash, hover over the arrow, show more apps, collapse after launch"
         case .hover:
             "Under the pointer, above the bar, hover, window previews, previews open after, delay, speed, name, nothing, closed apps, magnify, lift,"
-                + " highlight, strength, smoothness, fine tuning, restore defaults"
+                + " highlight, strength, smoothness, fine tuning, restore defaults, show pop-ups on hover for running apps, popup, disable"
         case .launcher:
             "Launcher, start with recent work, new downloads and screenshots, closed windows, history, hidden files, apps that are not remembered, "
                 + "recent work and apps, clear, open settings, show"
@@ -159,7 +159,10 @@ struct SettingsView: View {
             }
         } detail: {
             if let selected {
-                Form { page(selected) }
+                Form {
+                    if let warning = app.settings.warning { Label(warning, systemImage: "exclamationmark.triangle") }
+                    page(selected)
+                }
                     .formStyle(.grouped)
                     .environment(\.matchingTopics, matches)
                     .id(selected)
@@ -314,6 +317,7 @@ private struct AppsPage: View {
         }
         .settingsTopic(.apps)
         Section("Under the pointer") {
+            Toggle("Show pop-ups on hover for running apps", isOn: $settings.value.runningAppPopups)
             Picker("Above the bar", selection: $settings.value.hoverShows) {
                 Text("Window previews").tag(HoverShows.previews)
                 Text("Name").tag(HoverShows.name)
@@ -349,6 +353,7 @@ private struct AppsPage: View {
             value.hoverEffect = standard.hoverEffect
             value.hoverStrength = standard.hoverStrength
             value.hoverSmoothness = standard.hoverSmoothness
+            value.runningAppPopups = standard.runningAppPopups
             value.hoverShows = standard.hoverShows
             value.hoverDelay = standard.hoverDelay
         }
@@ -585,7 +590,7 @@ private struct ShortcutsPage: View {
         .settingsTopic(.snapKeys)
         Section {
             ShortcutRow(id: ShortcutCenter.emergencyID, title: "Quit UniBar and restore the Dock", standard: ShortcutCenter.emergencyStandard, settings: settings)
-        } header: { Text("Emergency") } footer: { Text("Works even when UniBar is frozen.") }
+        } header: { Text("Emergency") } footer: { Text("The rescue helper handles this shortcut independently of UniBar.") }
         .settingsTopic(.emergency)
     }
 

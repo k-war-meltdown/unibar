@@ -139,6 +139,7 @@ private final class PlainWindow: NSWindow {
 
     func refresh() async {
         let services = await Task.detached { (rescue: RescueAgent.isReady, login: SMAppService.mainApp.status == .enabled) }.value
+        ShortcutCenter.shared.refreshEmergency()
         set(\.rescueReady, services.rescue)
         set(\.opensAtLogin, services.login)
         set(\.screenRecording, CGPreflightScreenCaptureAccess())
@@ -179,27 +180,30 @@ private final class PlainWindow: NSWindow {
 @MainActor enum OldBars {
     private static let agreedKey = "agreedToDockChange"
     /// The way back matters most at this moment, so it names the keys that really work.
-    private static func question(_ app: AppState) -> String {
-        let keys = KeyComboText.text(app.settings.value.shortcuts[ShortcutCenter.emergencyID] ?? ShortcutCenter.emergencyStandard)
-        return "UniBar saves your Dock settings, changes them, and restarts the Dock. They come back when UniBar quits, or when you press \(keys)."
+    private static func question() -> String {
+        let info = "UniBar saves your Dock settings, changes them, and restarts the Dock. They come back when UniBar quits."
+        guard let keys = ShortcutCenter.shared.emergencyInUse else { return info + " No emergency shortcut is confirmed." }
+        return info + " You can also press \(KeyComboText.text(keys)) to quit and restore the Dock."
     }
 
     static func choose(_ mode: BarMode, app: AppState, done: @escaping @MainActor () -> Void = {}) {
-        guard mode != .native else { set(.native, app); done(); return }
+        guard mode != .native else { set(.native, app, done); return }
         guard RescueAgent.isReady, mode != app.settings.value.mode || mode != app.bars.machine.mode else { return }
-        if UserDefaults.standard.bool(forKey: agreedKey) { set(mode, app); done(); return }
-        MenuPresenter.confirm("Change the Dock's settings?", question(app), button: "Continue") {
+        if UserDefaults.standard.bool(forKey: agreedKey) { set(mode, app, done); return }
+        MenuPresenter.confirm("Change the Dock's settings?", question(), button: "Continue") {
             UserDefaults.standard.set(true, forKey: agreedKey)
-            set(mode, app)
-            done()
+            set(mode, app, done)
         }
     }
 
-    private static func set(_ mode: BarMode, _ app: AppState) {
+    private static func set(_ mode: BarMode, _ app: AppState, _ done: @escaping @MainActor () -> Void) {
+        guard !app.bars.removing else { return }
         app.settings.value.mode = mode
         app.bars.send(.choose(mode))
-        // When the originals could not be saved, the controller changed nothing. The settings must say so too.
-        if app.bars.machine.mode != mode { app.settings.value.mode = app.bars.machine.mode }
+        Task {
+            await app.bars.drain()
+            done()
+        }
     }
 }
 
@@ -211,30 +215,44 @@ private final class PlainWindow: NSWindow {
     }
 
     private static func remove(_ app: AppState) async {
+        guard app.bars.beginRemoval() else { return }
         app.settings.value.mode = .native
-        app.bars.send(.quit)
-        let journal = JournalFile.standard.url
-        // The saved originals are deleted only when they are back in place. While they exist, nothing else may go.
-        if FileManager.default.fileExists(atPath: journal.path) {
-            let result = Restorer.restoreNow()
-            guard !FileManager.default.fileExists(atPath: journal.path) else {
-                MenuPresenter.tell("The Dock could not be restored", "\(result) Nothing was removed.", button: "Try Again") {
-                    Task { await remove(app) }
-                }
-                return
-            }
+        await app.bars.drain()
+        let journal = JournalFile.standard
+        guard !FileManager.default.fileExists(atPath: journal.url.path) else {
+            removalFailed(app, app.bars.message ?? "The original Dock settings are still saved.")
+            return
         }
+        let wasRunning = app.isRunning
         app.stop()
+        app.settings.suspendSaving()
+        await app.work.flushHistory()
+        do {
+            try await Task.detached {
+                try journal.withLock {
+                    // Another process may have written a new journal while the app drained.
+                    guard try journal.load() == nil else { throw POSIXError(.EBUSY) }
+                    try FileManager.default.removeItem(at: journal.url.deletingLastPathComponent())
+                }
+            }.value
+        } catch {
+            app.settings.resumeSaving()
+            if wasRunning { app.start() }
+            removalFailed(app, error.localizedDescription)
+            return
+        }
         try? await RescueAgent.remove()
         _ = LoginItem.set(false)
-        try? await Task.sleep(for: .milliseconds(600))      // a change of the settings is saved after 300
-        let folder = journal.deletingLastPathComponent()
-        if FileManager.default.fileExists(atPath: folder.path) {
-            do { try FileManager.default.removeItem(at: folder) } catch { NSLog("UniBar: %@", error.localizedDescription) }
-        }
         UserDefaults.standard.removePersistentDomain(forName: AppIdentity.app)
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
         try? await Task.sleep(for: .milliseconds(500))
         exit(0)       // an ordinary quit would save the settings again
+    }
+
+    private static func removalFailed(_ app: AppState, _ reason: String) {
+        app.bars.cancelRemoval()
+        MenuPresenter.tell("UniBar could not be removed", reason, button: "Try Again") {
+            Task { await remove(app) }
+        }
     }
 }

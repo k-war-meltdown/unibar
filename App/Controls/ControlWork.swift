@@ -1,12 +1,6 @@
 import AppKit
 import ApplicationServices
-
-/// The answer of a command line tool.
-struct ToolResult: Sendable {
-    var isOK: Bool
-    var output: String
-    var error: String
-}
+import UniBarCore
 
 /// Runs slow work away from the main thread, so the bar never waits.
 enum ControlWork {
@@ -16,21 +10,8 @@ enum ControlWork {
         }
     }
 
-    static func tool(_ path: String, _ arguments: [String]) async -> ToolResult {
-        await run {
-            let process = Process(), out = Pipe(), problems = Pipe()
-            process.executableURL = URL(filePath: path)
-            process.arguments = arguments
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = out
-            process.standardError = problems
-            do { try process.run() } catch { return ToolResult(isOK: false, output: "", error: error.localizedDescription) }
-            let output = out.fileHandleForReading.readDataToEndOfFile()
-            let error = problems.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return ToolResult(isOK: process.terminationStatus == 0, output: String(decoding: output, as: UTF8.self),
-                              error: String(decoding: error, as: UTF8.self))
-        }
+    static func tool(_ path: String, _ arguments: [String], timeout: Duration = .seconds(120), outputLimit: Int = 1_048_576) async -> ToolResult {
+        await run { ToolResult.run(path, arguments, timeout: timeout, outputLimit: outputLimit) }
     }
 
     /// Runs outside UniBar's own process, because macOS holds the caller while it asks the user for permission.

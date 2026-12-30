@@ -57,7 +57,7 @@ import UniBarCore
         status = "starting"
         Task {
             // Starting a live picture takes a quarter of a second. A single one is there at once.
-            guard let whole = await WindowCamera.picture(of: id, sharp: true, urgent: true), copies[id] != nil else { return }
+            guard let whole = await WindowCamera.picture(of: id, sharp: true, urgent: true), copies[id]?.picture === picture else { return }
             let scale = CGFloat(whole.width) / window.width
             let part = CGRect(x: (real.minX - window.minX) * scale, y: (real.minY - window.minY) * scale, width: real.width * scale, height: real.height * scale)
             if let cut = whole.cropping(to: part.integral), WindowPreview.showsSomething(cut) { picture.show(cut) }
@@ -66,15 +66,16 @@ import UniBarCore
             await startCover(cover, area, pid: pid, scale: scale)
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                guard copies[id] != nil else { return }
+                guard copies[id]?.picture === picture else { return }
                 guard let source = content.windows.first(where: { $0.windowID == id }) else { status = "window not found"; giveUp(id); return }
                 let part = real == window ? nil : real.offsetBy(dx: -window.minX, dy: -window.minY)
                 try await picture.start(SCContentFilter(desktopIndependentWindow: source), size: real.size, part: part, scale: scale)
                 await picture.waitUntilShown(limit: 1000)
-                guard copies[id] != nil else { return }
+                guard copies[id]?.picture === picture else { return }
                 status = picture.isLive ? "showing" : "no picture"
                 if !picture.isLive { giveUp(id) }
             } catch {
+                guard copies[id]?.picture === picture else { return }
                 status = "failed: \(error.localizedDescription)"
                 giveUp(id)
             }
@@ -157,16 +158,19 @@ import UniBarCore
         }
         guard !targets.isEmpty else { tap?.stop(); tap = nil; return }
         if tap == nil {
-            let new = CopyTap { target in Task { await Self.cancel(target) } }
+            let new = CopyTap { [weak self] target in Task { @MainActor in await self?.cancel(target) } }
             guard new.start() else { status = "clicks are not allowed"; order.forEach(giveUp); return }
             tap = new
         }
         tap?.update(targets)
     }
 
-    private static func cancel(_ target: CopyTarget) async {
+    private func cancel(_ target: CopyTarget) async {
+        guard let picture = copies[target.window]?.picture else { return }
         let middle = CGPoint(x: target.map.real.midX, y: target.map.real.midY)
-        if let node = await AXClient.shared.panel(at: middle, of: target.pid) { await AXClient.shared.perform(node, kAXCancelAction) }
+        if let node = await AXClient.shared.panel(at: middle, of: target.pid), copies[target.window]?.picture === picture {
+            await AXClient.shared.perform(node, kAXCancelAction)
+        }
     }
 
     /// Above the app's window, but always below the screen saver and the system's own prompts.

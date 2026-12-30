@@ -44,12 +44,14 @@ enum PrivateCalls {
         return (first as! CGImage)
     }
 
+    private typealias ConnectionID = @convention(c) () -> Int32
+    private typealias SpacesForWindows = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
+    private static let mainConnection = find("CGSMainConnectionID", ConnectionID.self)
+    private static let spacesForWindows = find("CGSCopySpacesForWindows", SpacesForWindows.self)
+
     /// The desktops (by their ManagedSpaceID) that show this window.
     static func desktops(showing window: CGWindowID) -> [Int] {
-        typealias Connection = @convention(c) () -> Int32
-        typealias Copy = @convention(c) (Int32, Int32, CFArray) -> Unmanaged<CFArray>?
-        guard let connection = find("CGSMainConnectionID", Connection.self),
-              let copy = find("CGSCopySpacesForWindows", Copy.self) else { return [] }
+        guard let connection = mainConnection, let copy = spacesForWindows else { return [] }
         return copy(connection(), 7, [window] as CFArray)?.takeRetainedValue() as? [Int] ?? []      // 7 means every kind of desktop
     }
 

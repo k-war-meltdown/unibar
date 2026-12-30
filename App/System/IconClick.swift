@@ -1,4 +1,5 @@
 import AppKit
+import UniBarCore
 
 /// Clicks an icon of the hidden top bar the way macOS does, without moving the pointer. Works for every app.
 @MainActor enum IconClick {
@@ -53,13 +54,28 @@ import AppKit
         return (list?.first?[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
     }
 
+    nonisolated static func isOnScreen(_ window: CGWindowID) -> Bool {
+        let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], window) as? [[String: Any]]
+        return list?.first?[kCGWindowIsOnscreen as String] as? Bool == true
+    }
+
     /// The panels that hang from the top bar now, on every desktop.
-    static func pillPanels(_ agent: pid_t) -> Set<CGWindowID> {
+    @concurrent nonisolated static func pillPanels(_ agent: pid_t) async -> Set<CGWindowID> {
         let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
         return Set(list.compactMap { window in
             guard window[kCGWindowOwnerPID as String] as? pid_t == agent, window[kCGWindowLayer as String] as? Int ?? 0 > 24 else { return nil }
             return window[kCGWindowNumber as String] as? CGWindowID
         })
+    }
+
+    /// Newly opened panels can take a few frames to acquire their desktop. Keep the full scans off the UI thread.
+    @concurrent nonisolated static func newPanel(_ agent: pid_t, besides old: Set<CGWindowID>) async -> CGWindowID? {
+        for delay in PanelPolling.delays {
+            do { try await Task.sleep(for: delay) } catch { return nil }
+            let candidates = await pillPanels(agent).subtracting(old)
+            if let id = candidates.first(where: { !PrivateCalls.desktops(showing: $0).isEmpty }) { return id }
+        }
+        return nil
     }
 
     /// Clicks once. Clicking twice would switch some apps on and off again.

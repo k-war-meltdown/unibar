@@ -3,73 +3,122 @@ import Foundation
 import UniBarCore
 
 /// Applies `PointerGuard` to the real pointer. It runs on its own thread, so a busy app never makes the pointer lag.
-final class PointerGuardTap: @unchecked Sendable {       // every stored value is protected by `lock`
+final class PointerGuardTap: @unchecked Sendable {       // lifecycle on the main actor, shared values protected by lock
     private let lock = NSLock()
     private var rules: PointerGuard
     private var port: CFMachPort?
     private var loop: CFRunLoop?
     private var isInCorner = false, isAsking = false
-    private let cornerReached, topBarAsked: @Sendable () -> Void
+    private let cornerReached, topBarAsked, stopped: @Sendable (PointerGuardTap) -> Void
+    @MainActor private var used = false
 
-    /// Both are called on the thread of the pointer: `cornerReached` once each time the pointer goes into a hot corner at the top,
-    /// and `topBarAsked` once each time it touches the top edge with Option held.
-    init(rules: PointerGuard, cornerReached: @escaping @Sendable () -> Void, topBarAsked: @escaping @Sendable () -> Void) {
+    /// The pointer thread reports a hot corner, an Option touch at the top edge, or an unexpected loss of the tap.
+    init(rules: PointerGuard, cornerReached: @escaping @Sendable (PointerGuardTap) -> Void,
+         topBarAsked: @escaping @Sendable (PointerGuardTap) -> Void, stopped: @escaping @Sendable (PointerGuardTap) -> Void) {
         self.rules = rules
         self.cornerReached = cornerReached
         self.topBarAsked = topBarAsked
+        self.stopped = stopped
     }
 
     func update(_ new: PointerGuard) { lock.withLock { rules = new } }
 
-    /// Returns false when macOS refuses, which means the permission is missing.
-    func start() -> Bool {
-        guard lock.withLock({ port == nil }) else { return true }
-        let kinds: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
-        let mask = kinds.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
-        let callback: CGEventTapCallBack = { _, type, event, info in
+    // Construct the C callback outside start() so the pool body never inherits MainActor.
+    nonisolated private static var eventCallback: CGEventTapCallBack {
+        { _, type, event, info in
             // This thread handles every movement and never ends, so nothing else would clear its temporary memory.
             if let info { autoreleasepool { Unmanaged<PointerGuardTap>.fromOpaque(info).takeUnretainedValue().handle(type, event) } }
             return Unmanaged.passUnretained(event)
         }
+    }
+
+    /// Each run uses its own tap, so a delayed callback can never reach a replacement's port.
+    @MainActor func start() -> Bool {
+        guard !used else { return lock.withLock { loop != nil } }
+        used = true
+        let kinds: [CGEventType] = [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
+        let mask = kinds.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
         let me = Unmanaged.passUnretained(self).toOpaque()
         // The first location acts before macOS tracks the pointer. The second is the fallback.
         guard let port = [CGEventTapLocation.cghidEventTap, .cgSessionEventTap].lazy.compactMap({
-            CGEvent.tapCreate(tap: $0, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: callback, userInfo: me)
+            CGEvent.tapCreate(tap: $0, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: Self.eventCallback, userInfo: me)
         }).first else { return false }
         lock.withLock { self.port = port }
-        let thread = Thread { [weak self] in
-            guard let self else { return }
-            let source = lock.withLock { self.port.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) } }
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-            lock.withLock { loop = CFRunLoopGetCurrent() }
-            CFRunLoopRun()
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [self] in
+            // The event callback's userInfo is unretained. Hold it until the source has been removed.
+            withExtendedLifetime(self) { run(ready: ready) }
         }
         thread.name = "app.unibar.pointer-guard"
         thread.qualityOfService = .userInteractive
         thread.start()
-        return true
+        let started = ready.wait(timeout: .now() + .milliseconds(500)) == .success
+            && lock.withLock { loop != nil } && CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port)
+        if !started { stop() }
+        return started
     }
 
-    /// Call this before letting go of the object.
-    func stop() {
-        lock.withLock {
-            if let port {
-                CGEvent.tapEnable(tap: port, enable: false)
-                CFMachPortInvalidate(port)
-            }
-            if let loop { CFRunLoopStop(loop) }
+    private func run(ready: DispatchSemaphore) {
+        guard let port = lock.withLock({ port }), let source = CFMachPortCreateRunLoopSource(nil, port, 0),
+              let current = CFRunLoopGetCurrent() else {
+            ready.signal()
+            return
+        }
+        CFRunLoopAddSource(current, source, .commonModes)
+        defer { CFRunLoopRemoveSource(current, source, .commonModes) }
+        guard CFRunLoopContainsSource(current, source, .defaultMode), CFMachPortIsValid(port) else {
+            ready.signal()
+            return
+        }
+        // Signal from *inside* the run loop. A stop before CFRunLoopRun would otherwise be lost.
+        CFRunLoopPerformBlock(current, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            let cancelled = self?.lock.withLock {
+                guard let self, self.port != nil else { return true }
+                self.loop = CFRunLoopGetCurrent()
+                return false
+            } ?? true
+            if cancelled { CFRunLoopStop(CFRunLoopGetCurrent()) }
+            ready.signal()
+        }
+        // A dead port need not deliver a disabled event. Poll from the worker even when
+        // the mouse isn't moving, and relinquish the hidden menu bar on any unexpected exit.
+        while lock.withLock({ self.port != nil }) {
+            let result = CFRunLoopRunInMode(.defaultMode, 1, false)
+            guard result == .timedOut, CFMachPortIsValid(port), CGEvent.tapIsEnabled(tap: port) else { break }
+        }
+        let unexpected = lock.withLock {
+            loop = nil
+            return self.port != nil
+        }
+        if unexpected { stopped(self) }
+    }
+
+    /// Detach under the lock, invalidate outside it, and let the worker finish on its own.
+    @MainActor func stop() {
+        let (oldPort, oldLoop) = lock.withLock {
+            let old = (port, loop)
             port = nil
             loop = nil
+            return old
         }
+        if let oldPort {
+            CGEvent.tapEnable(tap: oldPort, enable: false)
+            CFMachPortInvalidate(oldPort)
+        }
+        if let oldLoop { CFRunLoopStop(oldLoop) }
     }
 
     private func handle(_ type: CGEventType, _ event: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            lock.withLock { if let port { CGEvent.tapEnable(tap: port, enable: true) } }
+            if let port = lock.withLock({ port }) {
+                CGEvent.tapEnable(tap: port, enable: true)
+                if !CFMachPortIsValid(port) || !CGEvent.tapIsEnabled(tap: port) { CFRunLoopStop(CFRunLoopGetCurrent()) }
+            }
             return
         }
         let point = event.location
-        let rules = lock.withLock { rules }, optionHeld = event.flags.contains(.maskAlternate)
+        guard let rules = lock.withLock({ port == nil ? nil : rules }) else { return }
+        let optionHeld = event.flags.contains(.maskAlternate)
         let allowed = rules.adjusted(point, optionHeld: optionHeld, buttonDown: type != .mouseMoved)
         let isCorner = rules.isOnlyForCorner(allowed, optionHeld: optionHeld)
         let asks = rules.asksForTopBar(allowed, optionHeld: optionHeld)
@@ -77,8 +126,8 @@ final class PointerGuardTap: @unchecked Sendable {       // every stored value i
             defer { (isInCorner, isAsking) = (isCorner, asks) }
             return (isCorner && !isInCorner, asks && !isAsking)
         }
-        if isNew.corner { cornerReached() }
-        if isNew.asks { topBarAsked() }
+        if isNew.corner { cornerReached(self) }
+        if isNew.asks { topBarAsked(self) }
         if allowed != point { event.location = allowed }
     }
 }

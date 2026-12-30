@@ -29,7 +29,20 @@ import UniBarCore
     private(set) var recording: String?
     private(set) var voiceOverRuns = false
     /// The emergency keys the rescue helper has really registered. It registers them, so only it knows whether macOS took them.
-    private(set) var emergencyInUse: KeyCombo?
+    private var response: EmergencyShortcut?
+    private var responder: NSRunningApplication?
+    @ObservationIgnored private var request: String?
+    @ObservationIgnored private var expiry: Task<Void, Never>?
+    @ObservationIgnored private var askedAt: ContinuousClock.Instant?
+    private var choice: KeyCombo { settings?.value.shortcuts[Self.emergencyID] ?? Self.emergencyStandard }
+    var emergencyInUse: KeyCombo? {
+        guard response?.requested == choice, responder?.isTerminated == false else { return nil }
+        return response?.active
+    }
+    var emergencyStatus: String {
+        if let emergencyInUse { return KeyComboText.text(emergencyInUse) }
+        return response?.requested == choice ? "Unavailable" : "Unconfirmed"
+    }
 
     @ObservationIgnored private var settings: SettingsStore?
     @ObservationIgnored private var keys: [HotKey] = []
@@ -41,9 +54,35 @@ import UniBarCore
 
     private init() {
         rescue = DistributedWatch(AppIdentity.emergencyKeys) { [weak self] info in
-            guard let self, let code = info["keyCode"].flatMap(Int.init), let modifiers = info["modifiers"].flatMap(Int.init) else { return }
-            emergencyInUse = KeyCombo(keyCode: code, modifiers: modifiers)
+            guard let self else { return }
+            // An unsolicited notice means the helper started or reread settings. Ask for a fresh, correlated reply.
+            guard let token = info["request"] else { refreshEmergency(force: true); return }
+            guard request == token, let pid = info["pid"].flatMap(pid_t.init),
+                  let helper = NSRunningApplication(processIdentifier: pid), helper.bundleIdentifier == "app.unibar.rescue",
+                  let reply = EmergencyShortcut(message: info, expecting: choice) else { return }
+            request = nil
+            expiry?.cancel()
+            responder = helper
+            response = reply
         }
+    }
+
+    func refreshEmergency(force: Bool = false) {
+        if !force, let askedAt, askedAt.duration(to: .now) < .seconds(10), responder?.isTerminated == false { return }
+        if force || responder?.isTerminated != false || request != nil { response = nil }
+        let token = UUID().uuidString
+        request = token
+        askedAt = .now
+        expiry?.cancel()
+        expiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard let self, request == token else { return }
+            request = nil
+            response = nil
+            responder = nil
+        }
+        DistributedNotificationCenter.default().postNotificationName(Notification.Name(AppIdentity.emergencyKeys + ".request"),
+                                                                      object: nil, userInfo: ["request": token], deliverImmediately: true)
     }
 
     static func standardDefinitions(app: AppState, launcher: @escaping @MainActor () -> Void,
@@ -85,6 +124,7 @@ import UniBarCore
         }
         follow()
         register()
+        refreshEmergency(force: true)
     }
 
     private func follow() {
@@ -152,7 +192,6 @@ import UniBarCore
     }
 
     func reset(_ id: String) {
-        if id == Self.emergencyID { emergencyInUse = nil }
         settings?.value.shortcuts[id] = nil
     }
 
@@ -162,9 +201,9 @@ import UniBarCore
         if modifiers == 0 && code == kVK_Escape { stopRecording(); return }
         if modifiers == 0 && code == kVK_Delete { reset(id); stopRecording(); return }
         // Without one of these keys, ordinary typing would trigger the shortcut everywhere.
-        guard modifiers & (controlKey | optionKey | cmdKey) != 0 || KeyComboText.functionKeys[code] != nil else { NSSound.beep(); return }
-        if id == Self.emergencyID { emergencyInUse = nil }           // until the rescue helper answers
-        settings.value.shortcuts[id] = KeyCombo(keyCode: code, modifiers: modifiers)
+        let combo = KeyCombo(keyCode: code, modifiers: modifiers)
+        guard combo.isRepresentable else { NSSound.beep(); return }
+        settings.value.shortcuts[id] = combo
         stopRecording()
     }
 }
@@ -249,6 +288,8 @@ struct ShortcutRow: View {
             }
             if isRecording {
                 Text("Esc cancels. Delete restores the default.").font(.callout).foregroundStyle(.secondary)
+            } else if id == ShortcutCenter.emergencyID && center.emergencyInUse == nil {
+                Label("Emergency shortcut: \(center.emergencyStatus)", systemImage: "exclamationmark.triangle").font(.callout)
             } else if isRefused {
                 Label("These keys are already in use.\(instead.map { " \(KeyComboText.text($0)) works instead." } ?? "")", systemImage: "exclamationmark.triangle")
                     .font(.callout)

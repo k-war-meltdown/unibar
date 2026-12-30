@@ -4,6 +4,9 @@ public enum BarEvent: Equatable, Sendable {
     case session(active: Bool)     // screen locked, or another user switched in
     case settingsMayHaveChanged    // wake, display change, Dock restart
     case nativeBarWanted(Bool)     // "Show system top bar" pressed, and its end
+    case guardStartFailed
+    case guardStopped
+    case journalFailed(previous: BarMode)
     case emergency
     case quit
     case powerOff(opensAtLogin: Bool)
@@ -37,7 +40,7 @@ public struct BarStateMachine: Equatable, Sendable {
             mode = .native
             effects = setGuard() + [.restore]
         case .choose(let new):
-            guard new != mode else { return [] }
+            guard new != mode else { return setGuard() }
             mode = new
             effects = [.saveJournal, .apply(new)] + setGuard()
             if new == .enhanced && !permitted { effects.append(.askForPermission) }
@@ -48,7 +51,16 @@ public struct BarStateMachine: Equatable, Sendable {
             active = isActive
             effects = setGuard() + (isActive && mode != .native ? [.verify] : [])
         case .settingsMayHaveChanged:
-            if mode != .native { effects = [.verify] }
+            if mode != .native { effects = setGuard() + [.verify] }
+        case .guardStartFailed:
+            guardRunning = false
+        case .guardStopped:
+            if guardRunning { effects = [.stopGuard] }
+            guardRunning = false
+        case .journalFailed(let previous):
+            // Roll back only the mode. Permission and session may have changed during the write.
+            mode = previous
+            effects = setGuard()
         case .nativeBarWanted(let wanted):
             nativeWanted = wanted
             effects = setGuard()

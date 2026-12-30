@@ -35,11 +35,13 @@ import Observation
         guard !isLoading else { return }
         isLoading = true
         problem = nil
-        let result = await ControlWork.tool("/usr/bin/shortcuts", ["list"])
+        let result = await ControlWork.tool("/usr/bin/shortcuts", ["list"], timeout: .seconds(30), outputLimit: 16 * 1_048_576)
         isLoading = false
-        if result.isOK { available = result.output.split(separator: "\n").map(String.init).filter { !$0.isEmpty } } else {
-            problem = "Your shortcuts could not be read."
+        guard result.isOK, !result.outputTruncated else {
+            problem = result.outputTruncated ? "The shortcut list is too large to show in full." : "Your shortcuts could not be read."
+            return
         }
+        available = result.output.split(separator: "\n").map(String.init)
     }
 
     func choose(_ name: String) { settings.toggle(name, in: \.focusShortcuts) }
@@ -49,7 +51,7 @@ import Observation
         running = name
         problem = nil
         Task {
-            let result = await ControlWork.tool("/usr/bin/shortcuts", ["run", "--", name])
+            let result = await ControlWork.tool("/usr/bin/shortcuts", ["run", "--", name], outputLimit: 0)
             running = nil
             refresh()
             if !result.isOK { problem = "“\(name)” did not run. Try it in the Shortcuts app." }

@@ -3,13 +3,6 @@ import Observation
 import SwiftUI
 import UniBarCore
 
-/// An app that a desktop shows in the bar.
-struct DesktopApp: Identifiable, Equatable {
-    let id: String
-    let pid: pid_t
-    let name: String
-}
-
 /// Learns which windows and files the user works on, and knows the windows on other desktops.
 /// It keeps paths, titles, apps and times on this Mac. It never opens a file.
 @MainActor @Observable final class WorkStore {
@@ -24,8 +17,8 @@ struct DesktopApp: Identifiable, Equatable {
 
     @ObservationIgnored private(set) var history = WorkHistory()
     @ObservationIgnored private let settings: SettingsStore
-    @ObservationIgnored private let windows: WindowStore
-    @ObservationIgnored private let desktops: DesktopStore
+    @ObservationIgnored let windows: WindowStore
+    @ObservationIgnored let desktops: DesktopStore
     @ObservationIgnored private let disk = HistoryFile(url: WorkHistory.standard)
 
     /// The file and the title of each window, also of those on other desktops.
@@ -36,7 +29,7 @@ struct DesktopApp: Identifiable, Equatable {
     /// The title a window had when its file was read.
     @ObservationIgnored private var readTitles: [CGWindowID: String] = [:]
     @ObservationIgnored private var nodes: [CGWindowID: AXNode] = [:]
-    @ObservationIgnored private var owners: [Int: pid_t] = [:]
+    @ObservationIgnored private(set) var owners: [Int: pid_t] = [:]
     /// The app of each window, because it can have quit when its last window tells that it is closed.
     @ObservationIgnored private var faces: [CGWindowID: (id: String, name: String)] = [:]
     /// How long each window was in front altogether, and until when.
@@ -56,6 +49,9 @@ struct DesktopApp: Identifiable, Equatable {
     @ObservationIgnored private var isOn = false
     @ObservationIgnored private var isReading = false
     @ObservationIgnored private var isLoaded = false
+    @ObservationIgnored private var loading: Task<Void, Never>?
+    @ObservationIgnored private var clearGeneration = 0
+    @ObservationIgnored private var windowGeneration = 0
     @ObservationIgnored private var isFollowing = false
     @ObservationIgnored private var waiting: Set<CGWindowID> = []
     @ObservationIgnored private var tries: [CGWindowID: Int] = [:]
@@ -63,6 +59,8 @@ struct DesktopApp: Identifiable, Equatable {
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var refreshes = 0
     @ObservationIgnored private var looks = 0
+    @ObservationIgnored private var membershipTask: Task<Void, Never>?
+    @ObservationIgnored private var memberships = DesktopMemberships()
     @ObservationIgnored private var prunedAt = Date.distantPast
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
@@ -99,6 +97,9 @@ struct DesktopApp: Identifiable, Equatable {
     func stop() {
         guard isOn else { return }
         isOn = false
+        looks += 1
+        membershipTask?.cancel()
+        memberships = DesktopMemberships()
         observers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
         observers = []
         UserChoice.made()
@@ -107,11 +108,11 @@ struct DesktopApp: Identifiable, Equatable {
 
     private func resume() {
         guard !isReading else { return }
-        isReading = true
-        if !isLoaded {
-            history = disk.load()
-            isLoaded = true
+        guard isLoaded else {
+            if loading == nil { loadHistory() }
+            return
         }
+        isReading = true
         history.windows.removeAll { parked.contains($0.id) }
         parked = []
         Self.knownBrowsers = nil   // a browser can be new
@@ -120,7 +121,31 @@ struct DesktopApp: Identifiable, Equatable {
         Task { await refresh() }
     }
 
+    private func loadHistory() {
+        loading = Task {
+            do {
+                let saved = try await disk.load()
+                guard !Task.isCancelled else { return }
+                loading = nil
+                guard isOn, settings.value.showContinue, Permission.isGiven else { return }
+                history = saved
+                for app in settings.value.continueSkips { history.forget(app: app) }
+                if !settings.value.remembersWindows { history.windows = [] }
+                isLoaded = true
+                look()
+            } catch {
+                guard !Task.isCancelled else { return }
+                // Keep the completed attempt until pause or clear. Window events must not reread a malformed file.
+                notice = "Recent work could not be read. The saved file has been kept."
+            }
+        }
+    }
+
+    func flushHistory() async { await disk.flush() }
+
     private func pause(counts: Bool) {
+        loading?.cancel()
+        loading = nil
         guard isReading else { return }
         isReading = false
         let spans = leaving.values.flatMap { $0.end(.noAnswer) } + tracker.stop(at: .now)
@@ -134,7 +159,7 @@ struct DesktopApp: Identifiable, Equatable {
         tries = [:]
         saving?.cancel()
         saving = nil
-        if counts { disk.saveNow(history) }
+        disk.save(history)
     }
 
     // MARK: Following the windows
@@ -149,6 +174,7 @@ struct DesktopApp: Identifiable, Equatable {
                 self.isFollowing = false
                 self.follow()
                 self.look()
+                if displays != self.desktops.displays { self.memberships = DesktopMemberships() }
                 if predicting || rows != self.windows.rows || displays != self.desktops.displays { self.readDesktops() }
             }
         }
@@ -158,6 +184,7 @@ struct DesktopApp: Identifiable, Equatable {
     private func look() {
         guard isOn else { return }
         if settings.value.showContinue && Permission.isGiven { resume() } else { switchOff(); return }
+        guard isReading else { return }
         let front = windows.activeID
         if frontSince?.id != front {
             leaveFront()
@@ -320,6 +347,7 @@ struct DesktopApp: Identifiable, Equatable {
         (faces[id], used[id]) = (nil, nil)
         files[id] = nil
         titles[id] = nil
+        memberships.remove(Int(id))
         stale.remove(id)
         readTitles[id] = nil
         nodes[id] = nil
@@ -335,6 +363,9 @@ struct DesktopApp: Identifiable, Equatable {
         history.prune(now: .now, keeping: Set(settings.value.continuePinned))
     }
 
+}
+
+extension WorkStore {
     private func save() {
         guard isLoaded else { return }          // what was never read must not be written over
         saving?.cancel()
@@ -347,6 +378,10 @@ struct DesktopApp: Identifiable, Equatable {
 
     /// Also forgets pinned and hidden files, because their names are kept too.
     func forgetEverything() {
+        clearGeneration += 1
+        windowGeneration += 1
+        loading?.cancel()
+        loading = nil
         _ = tracker.stop(at: .now)
         leaving = [:]
         history = WorkHistory()
@@ -355,40 +390,46 @@ struct DesktopApp: Identifiable, Equatable {
         settings.value.recents = []
         settings.value.launchCounts = [:]
         saving?.cancel()
-        disk.saveNow(history)
+        disk.save(history)
         (used, frontSince) = ([:], nil)
         look()                                  // the file in front starts again from now
     }
 
-    func forget(_ window: ClosedWindow) {
-        history.windows.removeAll { $0.id == window.id }
+    func forget(_ window: ClosedWindow) -> (@MainActor () -> Void)? {
+        guard isLoaded, let removed = history.removeForUndo(window, generation: windowGeneration) else { return nil }
         save()
-    }
-    func bringBack(_ window: ClosedWindow) {
-        history.windows.append(window)
-        save()
+        return { [weak self] in
+            guard let self, isLoaded, history.restore(removed, generation: windowGeneration, settings: settings.value, now: .now) else { return }
+            save()
+        }
     }
 
     /// Titles of closed windows only. Files stay.
     func forgetWindows() {
-        // Without the permission, or with Continue off, the history is only on the disk.
-        var all = isLoaded ? history : disk.load()
-        all.windows = []
-        if isLoaded { history = all }
-        disk.saveNow(all)
+        windowGeneration += 1
+        if isLoaded {
+            history.windows = []
+            disk.save(history)
+        } else {
+            loading?.cancel()
+            loading = nil
+            disk.forgetWindows()
+            look()
+        }
     }
 
-    /// Nothing of this app is remembered from now on. Returns the way back.
     func skip(_ app: String) -> @MainActor () -> Void {
-        let before = history
+        let removed = history.removeForUndo(app: app)
+        let generation = clearGeneration, windowsAtSkip = windowGeneration
         settings.value.continueSkips.append(app)
-        history.forget(app: app)
-        save()
+        if isLoaded { disk.save(history) }
         return { [weak self] in
-            guard let self else { return }
+            guard let self, settings.value.continueSkips.contains(app) else { return }
             settings.value.continueSkips.removeAll { $0 == app }
-            history = before
-            save()
+            guard isLoaded, generation == clearGeneration else { return }
+            history.restoreMissing(removed, includeWindows: settings.value.remembersWindows && windowsAtSkip == windowGeneration)
+            prune()
+            disk.save(history)
         }
     }
 
@@ -429,14 +470,9 @@ extension WorkStore {
         return local + others.filter { !ids.contains($0.id) }
     }
 
-    func icon(of window: OtherWindow) -> NSImage {
-        let pid = owners[window.id] ?? windows.windows.first { Int($0.id) == window.id }?.pid
-            ?? window.appID.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0).first?.processIdentifier }
-        return pid.map { AppFaces.face($0).icon } ?? NSWorkspace.shared.icon(for: .application)
-    }
-
     /// Looks again which files and which windows there are. The windows come first, because a sleeping drive can take a while.
     func refresh() async {
+        await loading?.value
         guard isReading else { return }
         refreshes += 1
         let mine = refreshes
@@ -458,8 +494,13 @@ extension WorkStore {
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular && !$0.isHidden && $0 != .current }
         let names = Dictionary(apps.map { ($0.processIdentifier, (AppStore.id($0), $0.localizedName ?? "App")) }) { first, _ in first }
         let showing = Set(desktops.displays.map(\.currentID))
+        var requested = windows.desktopMembershipRows
         let windows = await DesktopStore.elsewhere(names: names, places: places, showing: showing)
-        if isOn, mine == looks, snapshot == desktops.displays { publish(windows) }
+        if isOn, mine == looks, snapshot == desktops.displays {
+            for (window, pid) in windows.windows where requested[window.id] == nil { requested[window.id] = .init(pid: pid) }
+            memberships = DesktopMemberships(windows: requested, spaces: windows.spaces)
+            publish(windows.windows)
+        }
     }
 
     func isFolder(_ path: String) -> Bool { folders.contains(path) }
@@ -479,10 +520,21 @@ extension WorkStore {
 
     /// The Accessibility cache also contains dormant windows. Only include live rows
     /// and windows from the filtered off-screen scan, never the entire cache.
-    private func readDesktops() {
+    private func readDesktops(queryMissing: Bool = true) {
         guard isOn, !windows.isPredicting else { return }
-        var pids = owners
-        for row in windows.rows { pids[Int(row.id)] = row.pid }
+        var requested = windows.desktopMembershipRows
+        for (id, pid) in owners where requested[id] == nil { requested[id] = .init(pid: pid) }
+        let pids = requested.mapValues(\.pid)
+        membershipTask?.cancel()
+        let missing = memberships.reconcile(requested)
+        if queryMissing, !missing.isEmpty {
+            membershipTask = Task {
+                let found = await DesktopStore.memberships(of: missing)
+                guard !Task.isCancelled, isOn else { return }
+                memberships.record(found, for: requested)
+                readDesktops(queryMissing: false)
+            }
+        }
         var apps: [String: DesktopApp] = [:], ids: [pid_t: String] = [:]
         for pid in Set(pids.values) {
             guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular, !app.isHidden else { continue }
@@ -491,8 +543,7 @@ extension WorkStore {
             apps[id] = DesktopApp(id: id, pid: pid, name: app.localizedName ?? "App")
         }
         let candidates = all.filter { pids[$0.id].flatMap { ids[$0] } != nil }
-        let memberships = Dictionary(uniqueKeysWithValues: pids.keys.map { ($0, PrivateCalls.desktops(showing: CGWindowID($0))) })
-        let grouped = OtherWindows.byDesktop(candidates, memberships: memberships, places: desktops.windowPlaces,
+        let grouped = OtherWindows.byDesktop(candidates, memberships: memberships.spaces, places: desktops.windowPlaces,
                                               showing: Set(desktops.displays.map(\.currentID)))
         if grouped != desktopWindows { desktopWindows = grouped }
         let found = grouped.flatMap { space, rows in
@@ -531,63 +582,5 @@ extension WorkStore {
         if await FileFacts.look(at: [path]).missing.isEmpty { missing.remove(path); return true }
         missing.insert(path)
         return false
-    }
-
-    /// Opens a file in the app that used it last, or goes to the window that shows it. Returns what went wrong.
-    func open(_ path: String, app: String?) async -> String? {
-        if let window = others.first(where: { $0.file == path }) { return await go(to: window) }
-        let url = URL(filePath: path), workspace = NSWorkspace.shared
-        guard let place = app.flatMap({ workspace.urlForApplication(withBundleIdentifier: $0) }) ?? workspace.urlForApplication(toOpen: url) else {
-            return "No app on this Mac opens “\(url.lastPathComponent)”."
-        }
-        return await open(url, with: place)
-    }
-
-    func open(_ url: URL, with app: URL) async -> String? {
-        UserChoice.made()
-        let setup = NSWorkspace.OpenConfiguration()
-        setup.activates = true
-        do {
-            _ = try await NSWorkspace.shared.open([url], withApplicationAt: app, configuration: setup)
-            return nil
-        } catch { return "“\(url.lastPathComponent)” could not be opened. \(error.localizedDescription)" }
-    }
-
-    /// Opens the app of a window that is closed, or brings it forward.
-    func reopen(_ window: ClosedWindow) async -> String? {
-        UserChoice.made()
-        guard let place = NSWorkspace.shared.urlForApplication(withBundleIdentifier: window.app) else { return "\(window.name) is no longer on this Mac." }
-        let setup = NSWorkspace.OpenConfiguration()
-        setup.activates = true
-        do {
-            _ = try await NSWorkspace.shared.openApplication(at: place, configuration: setup)
-            return nil
-        } catch { return "\(window.name) could not be opened. \(error.localizedDescription)" }
-    }
-
-    /// Goes to the desktop of a window and brings the window forward. Returns what went wrong.
-    func go(to window: OtherWindow, onSelectedDesktop: Bool = false) async -> String? {
-        // A window assigned to every desktop can also be here. An explicit desktop choice takes precedence.
-        if !onSelectedDesktop, let here = windows.windows.first(where: { Int($0.id) == window.id }) { windows.focus(here); return nil }
-        UserChoice.made()
-        let mine = UserChoice.count, id = CGWindowID(window.id)
-        let pid = owners[window.id] ?? windows.windows.first { $0.id == id }?.pid
-        let arrival = await desktops.go(toSpace: window.place.space, on: window.place.display)
-        var found = windows.windows.first { $0.id == id }
-        if arrival == .arrived || arrival == .alreadyThere {
-            // The app tells about its windows a moment after the desktop shows, and more slowly on the first visit.
-            for _ in 0..<20 where found == nil && mine == UserChoice.count {
-                try? await Task.sleep(for: .milliseconds(100))
-                found = windows.windows.first { $0.id == id }
-            }
-        }
-        guard mine == UserChoice.count else { return nil }
-        switch arrival.next(windowFound: found != nil) {
-        case .focus: if let found { windows.focus(found) }
-        case .bringAppForward: if let pid { _ = await AXClient.shared.bringForward(pid) }
-        case .explain(let reason): return reason
-        case .nothing: break
-        }
-        return nil
     }
 }

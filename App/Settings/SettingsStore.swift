@@ -5,12 +5,15 @@ import UniBarCore
 /// Holds the user's settings and saves every change.
 @MainActor @Observable final class SettingsStore {
     static let changed = Notification.Name("app.unibar.settings")
-    @ObservationIgnored private let file = SettingsFile.standard
+    @ObservationIgnored private let file: SettingsFile
+    @ObservationIgnored private let canSave: Bool
+    private(set) var warning: String?
     @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private var suspended = false
 
     var value: UniBarSettings {
         didSet {
-            guard value != oldValue else { return }
+            guard canSave, !suspended, value != oldValue else { return }
             saving?.cancel()
             saving = Task {
                 try? await Task.sleep(for: .milliseconds(300))
@@ -19,10 +22,41 @@ import UniBarCore
         }
     }
 
-    init() { value = SettingsFile.standard.load() }
+    init(file: SettingsFile = .standard) {
+        self.file = file
+        do {
+            value = try file.loadForEditing()
+            canSave = true
+        } catch {
+            value = UniBarSettings()
+            canSave = false
+            warning = "Couldn’t read settings. Changes won’t be saved until you reopen UniBar."
+            NSLog("UniBar: settings could not be read: %@", error.localizedDescription)
+        }
+    }
+
+    /// During removal neither a delayed write nor the termination callback may recreate the settings folder.
+    func suspendSaving() {
+        suspended = true
+        saving?.cancel()
+        saving = nil
+    }
+
+    func resumeSaving() {
+        suspended = false
+        saveNow()
+    }
 
     func saveNow() {
-        do { try file.save(value) } catch { NSLog("UniBar: settings could not be saved: %@", error.localizedDescription) }
+        guard canSave, !suspended else { return }
+        do {
+            try file.save(value)
+            warning = nil
+        } catch {
+            warning = "Couldn’t save your changes. Check access to the UniBar settings folder."
+            NSLog("UniBar: settings could not be saved: %@", error.localizedDescription)
+            return
+        }
         DistributedNotificationCenter.default().postNotificationName(Self.changed, object: nil, deliverImmediately: true)
     }
 

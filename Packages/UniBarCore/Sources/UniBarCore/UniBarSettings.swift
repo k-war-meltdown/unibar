@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import Foundation
 
 public enum BarSize: String, Codable, CaseIterable, Sendable { case small, medium, large }
@@ -14,6 +15,18 @@ public struct KeyCombo: Codable, Equatable, Sendable {
     public var keyCode: Int
     public var modifiers: Int
     public init(keyCode: Int, modifiers: Int) { self.keyCode = keyCode; self.modifiers = modifiers }
+
+    /// The macOS virtual keyboard and the four Carbon modifier bits recorded by UniBar.
+    private static let functionKeys: Set<Int> = [
+        kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+        kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20,
+    ]
+
+    public var isRepresentable: Bool {
+        let required = controlKey | optionKey | cmdKey
+        return (0...127).contains(keyCode) && modifiers & ~(required | shiftKey) == 0
+            && (modifiers & required != 0 || Self.functionKeys.contains(keyCode))
+    }
 }
 
 /// Everything the user can change. Every field has a default, so older files keep working.
@@ -76,6 +89,8 @@ public struct UniBarSettings: Codable, Equatable, Sendable {
 
     public var hoverEffect = HoverEffect.magnify
     public var hoverShows = HoverShows.previews
+    public var runningAppPopups = true
+    public var runningAppHover: HoverShows { runningAppPopups ? hoverShows : .nothing }
     /// From 0 to 1.
     public var hoverStrength = 0.45
     public var hoverSmoothness = 0.4
@@ -144,13 +159,33 @@ public struct SettingsFile: Sendable {
         SettingsFile(url: URL.applicationSupportDirectory.appending(path: "UniBar/settings.json"))
     }
 
-    /// A missing field gets its default. A file that cannot be read is kept next to the new one.
-    public func load() -> UniBarSettings {
-        guard let data = try? Data(contentsOf: url) else { return UniBarSettings() }
+    public func load() -> UniBarSettings { (try? loadForEditing()) ?? UniBarSettings() }
+
+    /// Only a missing file or a successful backup permits a fresh start. Read errors must disable saving.
+    public func loadForEditing() throws -> UniBarSettings {
+        try read(keepBrokenFile: true)
+    }
+
+    /// The helper only needs to read the settings. It must not move files out from under the app.
+    public func read(keepBrokenFile: Bool = false) throws -> UniBarSettings {
+        let data: Data
+        do { data = try Data(contentsOf: url) } catch CocoaError.fileReadNoSuchFile {
+            var info = stat()
+            guard lstat(url.path, &info) != 0, errno == ENOENT else { throw CocoaError(.fileReadNoSuchFile) }
+            return UniBarSettings()
+        }
         do {
-            guard let saved = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            guard var saved = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let base = try JSONSerialization.jsonObject(with: JSONEncoder().encode(UniBarSettings())) as? [String: Any]
             else { throw CocoaError(.fileReadCorruptFile) }
+            // One bad shortcut should not discard all the user's other choices.
+            if let shortcuts = saved["shortcuts"] as? [String: Any] {
+                saved["shortcuts"] = shortcuts.filter { _, value in
+                    guard let fields = value as? [String: Any], let bytes = try? JSONSerialization.data(withJSONObject: fields),
+                          let combo = try? JSONDecoder().decode(KeyCombo.self, from: bytes) else { return false }
+                    return combo.isRepresentable
+                }
+            }
             let merged = try JSONSerialization.data(withJSONObject: base.merging(saved) { $1 })
             var settings = try JSONDecoder().decode(UniBarSettings.self, from: merged)
             let version = saved["version"] as? Int ?? 1
@@ -165,9 +200,14 @@ public struct SettingsFile: Sendable {
             settings.version = UniBarSettings().version
             return settings
         } catch {
-            let broken = url.deletingLastPathComponent().appending(path: "settings.broken.json")
-            try? FileManager.default.removeItem(at: broken)
-            try? FileManager.default.moveItem(at: url, to: broken)
+            guard keepBrokenFile else { throw error }
+            let folder = url.deletingLastPathComponent()
+            let broken = folder.appending(path: "settings.broken.json")
+            if renamex_np(url.path, broken.path, UInt32(RENAME_EXCL)) != 0 {
+                guard errno == EEXIST else { throw error }
+                let another = folder.appending(path: "settings.broken-\(UUID()).json")
+                try FileManager.default.moveItem(at: url, to: another)
+            }
             return UniBarSettings()
         }
     }

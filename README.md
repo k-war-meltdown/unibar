@@ -11,7 +11,7 @@
 
 ![macOS 27](https://img.shields.io/badge/macOS-27-black)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-arm64-black)
-![Swift 6](https://img.shields.io/badge/Swift-6-orange)
+![Swift 6.4.4](https://img.shields.io/badge/Swift-6.4.4-orange)
 ![License: all rights reserved](https://img.shields.io/badge/license-all%20rights%20reserved-lightgrey)
 
 </div>
@@ -35,7 +35,7 @@ UniBar is a native Mac app that puts one bar at the bottom of your screen. It ho
 
 ## Build it
 
-You need an Apple Silicon Mac with macOS 27, Xcode 27, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and an Apple Development certificate (Xcode > Settings > Accounts; a free Apple Account works).
+You need an Apple Silicon Mac with macOS 27, Xcode 27.3 with Swift 6.4.4, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and an Apple Development certificate (Xcode > Settings > Accounts; a free Apple Account works).
 
 ```bash
 brew install xcodegen

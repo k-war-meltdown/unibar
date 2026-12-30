@@ -1,16 +1,22 @@
 import AppKit
 import ScreenCaptureKit
+import UniBarCore
 
 /// Receives the pictures of one stream on its own queue.
 final class PictureFeed: NSObject, SCStreamOutput, @unchecked Sendable {
+    private let pending = LatestPicture<IOSurface>()
     let show: @MainActor (IOSurface) -> Void
     init(show: @escaping @MainActor (IOSurface) -> Void) { self.show = show }
+    func stop() { pending.stop() }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer buffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, let image = buffer.imageBuffer, let surface = CVPixelBufferGetIOSurface(image)?.takeUnretainedValue() else { return }
         let picture = unsafeBitCast(surface, to: IOSurface.self)
-        let show = show
-        Task { @MainActor in show(picture) }
+        guard pending.offer(picture) else { return }
+        Task { @MainActor [weak self] in
+            guard let self, let picture = pending.take() else { return }
+            show(picture)
+        }
     }
 }
 
@@ -41,6 +47,7 @@ final class PictureFeed: NSObject, SCStreamOutput, @unchecked Sendable {
 
     /// `part` is the area of the display to show, measured from the display's own top left. Nil shows the whole window.
     func start(_ filter: SCContentFilter, size: CGSize, part: CGRect?, scale: CGFloat) async throws {
+        guard !isStopped else { return }
         let feed = PictureFeed { [weak self] in self?.receive($0) }
         let stream = SCStream(filter: filter, configuration: Self.setup(size, part, scale), delegate: nil)
         try stream.addStreamOutput(feed, type: .screen, sampleHandlerQueue: DispatchQueue(label: "app.unibar.picture", qos: .userInteractive))
@@ -66,6 +73,7 @@ final class PictureFeed: NSObject, SCStreamOutput, @unchecked Sendable {
     func stop() {
         guard !isStopped else { return }
         isStopped = true
+        feed?.stop()
         panel.orderOut(nil)
         content.layer?.contents = nil
         if let stream { Task { try? await stream.stopCapture() } }

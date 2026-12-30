@@ -143,9 +143,6 @@ import UniBarCore
     func pretendPermitted() { permitted = true }
     #endif
 
-    /// macOS shows its menu bar all the time, so there is nothing to bring back.
-    var canShowMenuBar: Bool { bars.machine.mode == .enhanced || UserDefaults.standard.bool(forKey: "_HIHideMenuBar") }
-
     /// Lets the pointer reach the top edge for 15 seconds, so the user can use macOS's own menu bar.
     func showMenuBar() {
         PopoverCenter.shared.close()
